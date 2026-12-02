@@ -852,8 +852,24 @@ def calculate_decision_metrics(
         if preference_eligible else None
     )
 
+    # A variant is fully compliant only when all measured hard checks pass.
+    # The optimizer's Feasible status is retained, but is not used as a substitute
+    # for the independent checks below.
+    hard_checks = {
+        "coverage_complete": coverage_pct is not None and coverage_pct >= 100.0,
+        "daily_rest_compliant": daily_rest_checked > 0 and daily_rest_compliant == daily_rest_checked,
+        "weekly_rest_compliant": weekly_rest_checked > 0 and weekly_rest_compliant == weekly_rest_checked,
+        "contract_days_compliant": contract_checked > 0 and contract_compliant == contract_checked,
+        "requested_days_off_compliant": days_off_checked > 0 and days_off_compliant == days_off_checked,
+        "no_long_without_consent": long_consent_violations == 0,
+        "no_duplicate_employee_day": duplicate_day_violations == 0,
+    }
+    hard_constraints_passed = all(hard_checks.values())
+
     return {
         "variant": f"Běh {int(run_id)}",
+        "hard_constraints_passed": hard_constraints_passed,
+        "hard_constraint_checks": hard_checks,
         "run_id": int(run_id),
         "assigned_positions": assigned_positions,
         "expected_positions": expected_positions,
@@ -1032,8 +1048,8 @@ def compare_schedule_assignments(run_a_id, assignments_a, run_b_id, assignments_
 
 def generate_ai_decision_support(metrics, selected_week, assignment_comparisons=None):
     """
-    Gemini compares aggregated metrics from up to five feasible schedule runs.
-    It advises the manager but never selects, edits or approves a schedule.
+    Gemini compares up to three saved variants using deterministic metrics.
+    It must not recommend a variant that fails a measured hard constraint.
     """
 
     client = init_gemini()
@@ -1052,8 +1068,10 @@ def generate_ai_decision_support(metrics, selected_week, assignment_comparisons=
     prompt = f"""
 Jsi modul podpory rozhodování s umělou inteligencí v systému plánování směn.
 
-Porovnej uložené proveditelné varianty rozvrhu podle souhrnných ukazatelů
+Porovnej uložené varianty rozvrhu podle souhrnných ukazatelů
  a anonymizovaných výsledků porovnání skutečného přiřazení směn uvedených níže.
+Varianty s hard_constraints_passed=false označ jako nevyhovující a nikdy je
+nedoporučuj jako plně přípustné.
 
 DATA PRO POROVNÁNÍ ROZVRHŮ:
 {json.dumps(safe_payload, ensure_ascii=False, indent=2)}
@@ -1087,6 +1105,10 @@ DŮLEŽITÁ PRAVIDLA:
 - Používej pouze dodané ukazatele. Nevymýšlej si fakta ani příčiny.
 - Označení běhu jako proveditelného samo o sobě nedokazuje splnění všech
   možných právních nebo provozních požadavků.
+- Nejprve vyhodnoť hard_constraints_passed a hard_constraint_checks.
+  Variantu s nevyhovujícími kontrolami označ „Nevyhovuje kontrolám“.
+  Nedoporučuj ji jako nejlepší nebo plně přípustnou; uveď konkrétní
+  nevyhovující kontroly. Pokud žádná varianta neprojde, řekni to výslovně.
 - Netvrď, že byla kontrolována metrika, která v datech chybí.
 - U odpočinku používej pouze hodnoty z dodaných výpočtů; nevydávej samotnou proveditelnost za důkaz právního souladu.
 - Neodvozuj totožnost zaměstnanců ani nepopisuj jednotlivé zaměstnance.
@@ -2941,8 +2963,11 @@ with schedule_tab:
     variant_count = len(feasible_runs)
     can_generate_more = variant_count < 3
 
+    if variant_count > 0 and can_generate_more:
+        st.info(f"Pro tento týden už existuje {variant_count} úspěšná varianta. Můžete vytvořit alternativu ({3 - variant_count} zbývá).")
+
     if validation_ready and can_generate_more:
-        if st.button("Vygenerovat rozvrh" if variant_count == 0 else "Vygenerovat další variantu", type="primary", key="generate_weekly_schedule"):
+        if st.button("Vygenerovat rozvrh" if variant_count == 0 else "Vygenerovat alternativu", type="primary", key="generate_weekly_schedule"):
             run_id = None
             st.session_state.pop("ai_planning_assistant", None)
             try:
@@ -2985,14 +3010,14 @@ with schedule_tab:
                 st.error("Generování se nezdařilo. Rozvrh nebyl schválen.")
 
     elif validation_ready and variant_count >= 3:
-        st.caption("Jsou vytvořeny 3 úspěšné varianty — pro tento týden je dosažen limit.")
+        st.caption("Vytvořeny jsou všechny 3 povolené varianty pro tento týden.")
     elif not validation_ready:
         st.caption("Generování se odemkne po úspěšné kontrole týdenních údajů.")
 
     last_attempt = st.session_state.get("last_schedule_attempt", {})
     if last_attempt.get("week") == selected_week.isoformat():
         if last_attempt.get("status") == "Feasible":
-            st.success("Rozvrh vytvořen.")
+            st.success("Rozvrh úspěšně vytvořen. Níže zobrazíte rozpis a můžete jej zkontrolovat.")
         elif last_attempt.get("status") in ("Infeasible", "Failed"):
             st.error("Platný rozvrh se nepodařilo vytvořit.")
             if st.button("Požádat AI o rozbor problému", key="run_ai_planning_assistant", type="secondary"):
@@ -3025,7 +3050,7 @@ with schedule_tab:
 
     if not feasible_runs.empty:
         run_ids = feasible_runs["run_id"].astype(int).tolist()
-        selected_run_id = st.selectbox("Zobrazit variantu", run_ids, format_func=lambda value: f"Varianta {run_ids.index(value)+1} · běh {value}", key="view_schedule_run")
+        selected_run_id = st.selectbox("Zobrazit variantu", run_ids, index=0, format_func=lambda value: f"Varianta {run_ids.index(value)+1} · běh {value}", key="view_schedule_run")
         try:
             assignment_response = supabase.table("schedule_assignments").select("*").eq("run_id", int(selected_run_id)).order("work_date").execute()
             schedule_df = pd.DataFrame(assignment_response.data or [])
@@ -3108,6 +3133,7 @@ with schedule_tab:
                     for m in metrics:
                         rows.append({
                             "Varianta": m["variant"],
+                            "Kontrola omezení": "Vyhovuje" if m.get("hard_constraints_passed") else "Nevyhovuje",
                             "Pokrytí směn (%)": m["coverage_percent"],
                             "Preference splněny (%)": m["preference_match"]["match_percent"],
                             "Denní odpočinek 11 h": f'{m["daily_rest_compliance"]["employees_meeting_minimum_rest"]}/{m["daily_rest_compliance"]["employees_checked"]}',
@@ -3130,7 +3156,11 @@ with schedule_tab:
                             "Denní odpočinek (%)": (m["daily_rest_compliance"]["employees_meeting_minimum_rest"] / m["daily_rest_compliance"]["employees_checked"] * 100) if m["daily_rest_compliance"]["employees_checked"] else 0,
                             "Týdenní odpočinek (%)": (m["weekly_rest_compliance"]["employees_meeting_minimum_rest"] / m["weekly_rest_compliance"]["employees_checked"] * 100) if m["weekly_rest_compliance"]["employees_checked"] else 0
                         })
-                    st.bar_chart(pd.DataFrame(chart_rows).set_index("Varianta"))
+                    chart_df = pd.DataFrame(chart_rows).set_index("Varianta")
+                    st.bar_chart(chart_df)
+                    noncompliant = [m["variant"] for m in metrics if not m.get("hard_constraints_passed")]
+                    if noncompliant:
+                        st.warning("Některé varianty neprošly všemi kontrolami tvrdých omezení: " + ", ".join(noncompliant) + ". Nevybírejte je jako plně přípustné.")
                     if decision.get("report"):
                         with st.container(border=True):
                             st.markdown(decision["report"])
@@ -3140,19 +3170,10 @@ with schedule_tab:
                         for comp in decision.get("assignment_comparisons", []):
                             st.write(comp)
     elif len(feasible_runs) == 1:
-        st.caption("Po vytvoření alespoň dvou variant bude dostupné jejich porovnání pomocí AI.")
+        st.caption("Porovnání AI bude dostupné po vytvoření druhé varianty.")
 
 # ==========================================
 # 10. FOOTER
 # ==========================================
 st.divider()
 st.caption("Plánovač směn s AI | Manažerský přehled")
-
-# ==========================================
-# 10. FOOTER
-# ==========================================
-st.divider()
-
-st.caption(
-    "Plánovač směn s AI | Manažerský přehled"
-)
