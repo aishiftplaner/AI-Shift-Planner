@@ -236,15 +236,11 @@ VALIDATION DATA:
 {json.dumps(payload, ensure_ascii=False, indent=2)}
 
 YOUR TASKS:
-
-1. Give a short overall assessment of the validation results.
-2. Explain each distinct issue type in understandable language.
-3. Explain how the reported issues affect scheduling readiness.
-4. Group repeated issues and mention their counts.
-5. Suggest concrete actions for the manager.
-6. Prioritize Critical issues before Warnings.
-7. If there are no issues, explain that the submitted data passed
-   the current validation checks.
+- Write a concise manager-facing recommendation in Czech, maximum 5 short bullets.
+- Start with the main blocker and the number of affected records.
+- Give only the next concrete action(s); avoid repeating the validation table.
+- If there are no issues, say briefly that validation passed.
+- Do not use long headings, background explanations, or generic conclusions.
 
 IMPORTANT RULES:
 
@@ -257,10 +253,10 @@ IMPORTANT RULES:
 - Do not change database records or validation results.
 - The manager makes the final decision.
 - Do not include or infer employee identities.
-- Piš výhradně česky, profesionálně a stručně.
-- Používej krátké nadpisy a odrážky.
-- Odděluj ověřená fakta od hypotéz.
-- Závažnost uveď pouze nenápadně jako doplňující informaci.
+- Piš výhradně česky.
+- Maximálně 5 krátkých odrážek; žádné dlouhé odstavce ani opakování tabulky.
+- Používej pouze údaje z podkladů; nevymýšlej počty ani identitu zaměstnanců.
+- Uveď pouze konkrétní další krok pro manažera.
 
 Return only the manager-facing analysis.
 """
@@ -2918,9 +2914,47 @@ with schedule_tab:
     if validation_matches_week:
         if issues:
             st.error("Kontrola neúspěšná — plánování je zablokováno.")
-            if st.button("Požádat AI o rozbor problému", key="run_ai_conflict_analysis", type="secondary"):
+
+            # Compact, actionable issue summary based on actual validation data.
+            issue_groups = {}
+            for issue in issues:
+                issue_type = str(issue.get("issue_type", "UNKNOWN"))
+                group = issue_groups.setdefault(issue_type, {
+                    "severity": str(issue.get("severity", "Neznámá")),
+                    "description": str(issue.get("description", "Bez popisu")),
+                    "action": str(issue.get("recommended_action", "Zkontrolovat záznam.")),
+                    "employees": []
+                })
+                employee_id = issue.get("employee_id")
+                if employee_id is not None and str(employee_id) not in group["employees"]:
+                    group["employees"].append(str(employee_id))
+
+            critical_count = sum(
+                1 for issue in issues
+                if str(issue.get("severity", "")).lower() == "critical"
+            )
+            st.markdown(
+                f"**{len(issues)} problémů · {critical_count} kritických**  "
+                f"\n\nGenerování je zablokováno, dokud nebudou opraveny."
+            )
+            issue_rows = []
+            for group in issue_groups.values():
+                issue_rows.append({
+                    "Problém": group["description"],
+                    "Závažnost": group["severity"],
+                    "Počet": len(group["employees"]),
+                    "Zaměstnanci": ", ".join(group["employees"]) or "—",
+                    "Doporučený krok": group["action"]
+                })
+            st.dataframe(
+                pd.DataFrame(issue_rows),
+                use_container_width=True,
+                hide_index=True
+            )
+
+            if st.button("Požádat AI o stručný rozbor", key="run_ai_conflict_analysis", type="secondary"):
                 try:
-                    with st.spinner("AI připravuje stručný rozbor…"):
+                    with st.spinner("AI připravuje stručné doporučení…"):
                         report = generate_ai_conflict_analysis(issues, selected_week)
                     st.session_state["ai_conflict_analysis"] = {"week": selected_week.isoformat(), "report": report, "error": None}
                 except Exception as e:
@@ -2930,7 +2964,7 @@ with schedule_tab:
                 if ai_result.get("error"):
                     st.error("AI rozbor se nepodařilo dokončit.")
                 elif ai_result.get("report"):
-                    with st.container(border=True):
+                    with st.expander("AI doporučení", expanded=True):
                         st.markdown(ai_result["report"])
         else:
             st.success("Kontrola úspěšná — můžete generovat rozvrh.")
