@@ -713,6 +713,68 @@ def calculate_decision_metrics(
 
     total_net_hours = round(float(schedule["net_hours"].sum()), 1)
 
+    # Deterministic daily/weekly rest metrics for variant comparison.
+    def minutes_value(value):
+        if isinstance(value, time):
+            return value.hour * 60 + value.minute
+        parts = str(value).split(":")
+        return int(parts[0]) * 60 + int(parts[1])
+
+    week_start = min(schedule["work_date"].tolist())
+    daily_rest_checked = 0
+    daily_rest_compliant = 0
+    weekly_rest_checked = 0
+    weekly_rest_compliant = 0
+    smallest_daily_rest = None
+    smallest_weekly_rest = None
+
+    for employee_id in employees["employee_id"].astype(str).tolist():
+        employee_rows = schedule[schedule["employee_id"] == employee_id].copy()
+        if employee_rows.empty:
+            continue
+
+        intervals = []
+        for _, assignment in employee_rows.iterrows():
+            day_offset = (assignment["work_date"] - week_start).days
+            start_min = day_offset * 1440 + minutes_value(assignment["start_time"])
+            end_min = day_offset * 1440 + minutes_value(assignment["end_time"])
+            if end_min <= start_min:
+                end_min += 1440
+            intervals.append((start_min, end_min))
+        intervals.sort()
+
+        gaps = []
+        for idx in range(len(intervals) - 1):
+            gaps.append((intervals[idx + 1][0] - intervals[idx][1]) / 60)
+        gaps.append((intervals[0][0] + 7 * 1440 - intervals[-1][1]) / 60)
+
+        if gaps:
+            daily_rest_checked += 1
+            employee_min_daily = min(gaps)
+            smallest_daily_rest = (
+                employee_min_daily if smallest_daily_rest is None
+                else min(smallest_daily_rest, employee_min_daily)
+            )
+            if employee_min_daily >= MIN_DAILY_REST_HOURS:
+                daily_rest_compliant += 1
+
+            weekly_rest_checked += 1
+            employee_max_weekly = max(gaps)
+            smallest_weekly_rest = (
+                employee_max_weekly if smallest_weekly_rest is None
+                else min(smallest_weekly_rest, employee_max_weekly)
+            )
+            if employee_max_weekly >= MIN_WEEKLY_REST_HOURS:
+                weekly_rest_compliant += 1
+
+    employee_hours = schedule.groupby("employee_id")["net_hours"].sum()
+    hours_distribution = {
+        "employees_with_assignments": int(employee_hours.size),
+        "minimum_hours_per_employee": round(float(employee_hours.min()), 1) if not employee_hours.empty else None,
+        "maximum_hours_per_employee": round(float(employee_hours.max()), 1) if not employee_hours.empty else None,
+        "range_hours_per_employee": round(float(employee_hours.max() - employee_hours.min()), 1) if not employee_hours.empty else None,
+    }
+
     # Match each employee's actual assignments with contract and preferences.
     pref_by_employee = {
         row["employee_id"]: row
@@ -799,6 +861,19 @@ def calculate_decision_metrics(
         "shift_counts": shift_counts,
         "net_hours_by_shift": hours_by_shift,
         "total_net_hours": total_net_hours,
+        "hours_distribution": hours_distribution,
+        "daily_rest_compliance": {
+            "employees_meeting_minimum_rest": daily_rest_compliant,
+            "employees_checked": daily_rest_checked,
+            "minimum_observed_rest_hours": round(smallest_daily_rest, 1) if smallest_daily_rest is not None else None,
+            "required_rest_hours": MIN_DAILY_REST_HOURS
+        },
+        "weekly_rest_compliance": {
+            "employees_meeting_minimum_rest": weekly_rest_compliant,
+            "employees_checked": weekly_rest_checked,
+            "minimum_observed_longest_rest_hours": round(smallest_weekly_rest, 1) if smallest_weekly_rest is not None else None,
+            "required_rest_hours": MIN_WEEKLY_REST_HOURS
+        },
         "contract_compliance": {
             "employees_meeting_exact_workdays": contract_compliant,
             "employees_checked": contract_checked
@@ -967,9 +1042,8 @@ def generate_ai_decision_support(metrics, selected_week, assignment_comparisons=
         "week_start_date": selected_week.isoformat(),
         "number_of_variants": len(metrics),
         "comparison_scope_note": (
-            "Modul podpory rozhodování samostatně nepřepočítává denní ani "
-            "týdenní odpočinek. Tyto kontroly provádí plánovací algoritmus "
-            "a následná validace po výpočtu."
+            "Denní a týdenní odpočinek jsou vypočteny deterministicky z uložených "
+            "přiřazení a uvedeny v metrikách každé varianty."
         ),
         "variants": metrics,
         "actual_assignment_comparisons": assignment_comparisons or []
@@ -990,8 +1064,10 @@ DATA PRO POROVNÁNÍ ROZVRHŮ:
    doporučený krok manažera a podrobnosti v rozbalitelné logice textu.
    Závažnost uveď pouze nenápadně.
 1. Porovnej varianty pomocí stejných ukazatelů a vysvětli podstatné rozdíly.
-2. Zhodnoť pokrytí směn, čistý počet pracovních hodin, rozdělení směn,
-   dodržení smluvního počtu pracovních dnů a požadovaných dnů volna.
+2. Zhodnoť pokrytí směn, čistý počet pracovních hodin a rozdělení hodin mezi zaměstnance.
+3. Porovnej dodržení minimálně 11 hodin denního a 35 hodin týdenního odpočinku.
+   Použij pouze vypočtené metriky a upozorni na neúplné údaje.
+4. Zhodnoť dodržení smluvního počtu pracovních dnů a požadovaných dnů volna.
 3. Zhodnoť procento splnění preferencí a uveď počet způsobilých přiřazení,
    který byl použit jako základ výpočtu.
 4. Upozorni na zaznamenané směny Long bez souhlasu, opakované směny Long
@@ -1012,6 +1088,7 @@ DŮLEŽITÁ PRAVIDLA:
 - Označení běhu jako proveditelného samo o sobě nedokazuje splnění všech
   možných právních nebo provozních požadavků.
 - Netvrď, že byla kontrolována metrika, která v datech chybí.
+- U odpočinku používej pouze hodnoty z dodaných výpočtů; nevydávej samotnou proveditelnost za důkaz právního souladu.
 - Neodvozuj totožnost zaměstnanců ani nepopisuj jednotlivé zaměstnance.
 - Údaje o rozdílech v přiřazení jsou pouze souhrnné počty. Vysvětli,
   co měří, ale nevymýšlej, kteří zaměstnanci se změnili ani proč.
@@ -2772,53 +2849,37 @@ with employees_tab:
         )
 
 with schedule_tab:
-    st.subheader("Správa směn" if is_czech else "Schedule Management")
+    st.subheader("Správa směn")
 
     if week_is_approved:
         st.success(
-            f"Tento týden je uzamčen. Rozvrh byl schválen v běhu "
-            f"{approved_week_run['run_id']} a je dostupný pouze pro čtení."
+            f"Týden je uzamčen — schválený běh {approved_week_run['run_id']} je pouze pro čtení."
         )
     elif week_is_past:
-        st.info("Minulý týden je uzamčen a dostupný pouze pro čtení.")
+        st.info("Minulý týden je uzamčen a pouze pro čtení.")
     elif week_is_locked_by_deadline:
-        st.caption("Termín pro odevzdání preferencí již uplynul. Formulář zaměstnanců je uzamčen.")
+        st.caption("Termín pro odevzdání preferencí uplynul; formulář zaměstnanců je uzamčen.")
 
-    st.subheader("Kontrola týdenních údajů" if is_czech else "Weekly Data Validation")
+    # 1. Weekly data validation
+    st.subheader("1. Kontrola týdenních údajů")
+    st.caption(f"Týden od {selected_week.strftime('%d.%m.%Y')}")
 
-    st.write(
-        "Kontrolní modul ověřuje odevzdané údaje zaměstnanců před vytvořením rozvrhu."
-    )
-
-    st.write(f"Týden začínající: {selected_week}")
-
-    if st.button("Spustit kontrolu", type="primary", disabled=week_is_read_only):
-
-        validation_issues = validate_week_data(
-            active_employees,
-            week_preferences
-        )
-
+    if st.button("Spustit kontrolu", type="primary", disabled=week_is_read_only, key="run_week_validation"):
+        validation_issues = validate_week_data(active_employees, week_preferences)
         st.session_state["validation_result"] = {
             "week": selected_week.isoformat(),
             "issues": validation_issues
         }
-
         st.session_state.pop("ai_conflict_analysis", None)
-
+        st.session_state.pop("ai_planning_assistant", None)
         try:
-            sync_result = save_validation_issues(
-                validation_issues,
-                selected_week
-            )
-
+            sync_result = save_validation_issues(validation_issues, selected_week)
             st.session_state["validation_save_status"] = {
                 "week": selected_week.isoformat(),
                 "saved_count": sync_result["saved_count"],
                 "resolved_count": sync_result["resolved_count"],
                 "error": None
             }
-
         except Exception as e:
             st.session_state["validation_save_status"] = {
                 "week": selected_week.isoformat(),
@@ -2827,194 +2888,36 @@ with schedule_tab:
                 "error": str(e)
             }
 
-    result = st.session_state.get("validation_result")
-
-    if result and result["week"] == selected_week.isoformat():
-        issues = result.get("issues", [])
-        critical_count = sum(1 for item in issues if item.get("severity") == "Critical")
-        warning_count = sum(1 for item in issues if item.get("severity") == "Warning")
-
-        if critical_count:
-            st.error("Kontrola nedokončena — plánování je zablokováno.")
-        elif warning_count:
-            st.warning("Kontrola dokončena — před plánováním věnujte pozornost upozorněním.")
-        else:
-            st.success("Kontrola dokončena — připraveno k plánování.")
-
-        save_status = st.session_state.get("validation_save_status")
-        if save_status and save_status.get("week") == selected_week.isoformat():
-            if save_status.get("error"):
-                st.warning("Výsledek kontroly nebylo možné synchronizovat s databází.")
-            else:
-                st.caption("Výsledek kontroly byl uložen.")
-
-    else:
-        issues = []
-
-    st.subheader("Algoritmus plánování" if is_czech else "Scheduling Algorithm")
-
-    st.write(
-        "Matematický optimalizátor přiřazuje zaměstnance ke směnám. "
-        "Přiřazení zaměstnanců na jednotlivé pobočky následuje po rozdělení směn."
-    )
-
-    st.info(
-        "Pevná pravidla: přesný počet pracovních dnů podle smlouvy a požadované volné dny, "
-        "nejvýše jedna směna denně, výslovný souhlas s dlouhou směnou, "
-        "minimálně 11 hodin denního odpočinku a kontrola 35hodinového týdenního odpočinku. "
-        "Preference směn jsou zohledněny jako měkčí podmínky."
-    )
-
     validation = st.session_state.get("validation_result")
+    validation_matches_week = bool(validation and validation.get("week") == selected_week.isoformat())
+    issues = validation.get("issues", []) if validation_matches_week else []
+    validation_ready = bool(validation_matches_week and not issues and not week_is_read_only)
 
-    validation_ready = bool(
-        validation
-        and validation.get("week") == selected_week.isoformat()
-        and len(validation.get("issues", [])) == 0
-        and not week_is_read_only
-    )
-
-    if validation_ready:
-        st.success("Stav kontroly: PŘIPRAVENO")
-
-    else:
-        st.warning(
-            "Plánování je uzamčeno. Spusťte kontrolu a získejte stav PŘIPRAVENO "
-            "pro tento konkrétní týden."
-        )
-
-    # --------------------------------------
-    # Generate weekly schedule
-    # --------------------------------------
-    if st.button(
-        "Vygenerovat týdenní rozvrh",
-        type="primary",
-        disabled=(not validation_ready or week_is_read_only)
-    ):
-
-        run_id = None
-
-        # Clear previous Planning Assistant results for this week.
-        st.session_state.pop("ai_planning_assistant", None)
-
-        try:
-            run_id = create_schedule_run(selected_week)
-
-            with st.spinner(
-                "Optimalizační algoritmus právě vytváří rozvrh..."
-            ):
-
-                long_shift_history = load_long_shift_history(selected_week)
-                outcome = run_scheduling_algorithm(
-                    active_employees,
-                    week_preferences,
-                    shift_requirements,
-                    branches,
-                    selected_week,
-                    long_shift_history=long_shift_history
-                )
-
-            if outcome["feasible"]:
-
-                persist_schedule(
-                    run_id,
-                    outcome["assignments"]
-                )
-
-                update_schedule_run(
-                    run_id,
-                    "Feasible",
-                    outcome["assigned_positions"],
-                    outcome["unassigned_positions"]
-                )
-
-                st.session_state["last_schedule_run_id"] = int(run_id)
-
-                st.session_state["last_schedule_attempt"] = {
-                    "week": selected_week.isoformat(),
-                    "status": "Feasible",
-                    "failure_type": None,
-                    "outcome": outcome
-                }
-
-                st.success(
-                    f"Rozvrh byl úspěšně vytvořen. ID běhu: {run_id}"
-                )
-
-            else:
-                update_schedule_run(
-                    run_id,
-                    "Infeasible",
-                    outcome["assigned_positions"],
-                    outcome["unassigned_positions"]
-                )
-
-                st.session_state["last_schedule_run_id"] = int(run_id)
-
-                failure_type = outcome.get(
-                    "failure_type",
-                    "solver_infeasible"
-                )
-
-                st.session_state["last_schedule_attempt"] = {
-                    "week": selected_week.isoformat(),
-                    "status": "Infeasible",
-                    "failure_type": failure_type,
-                    "outcome": outcome
-                }
-
-                st.error("Nepodařilo se vytvořit platný rozvrh.")
-
-            st.session_state["last_schedule_message"] = (
-                outcome["message"]
-            )
-
-        except Exception as e:
-
-            if run_id is not None:
+    if validation_matches_week:
+        if issues:
+            st.error("Kontrola neúspěšná — plánování je zablokováno.")
+            if st.button("Požádat AI o rozbor problému", key="run_ai_conflict_analysis", type="secondary"):
                 try:
-                    update_schedule_run(
-                        run_id, "Failed", 0, 0
-                    )
-                except Exception:
-                    pass
+                    with st.spinner("AI připravuje stručný rozbor…"):
+                        report = generate_ai_conflict_analysis(issues, selected_week)
+                    st.session_state["ai_conflict_analysis"] = {"week": selected_week.isoformat(), "report": report, "error": None}
+                except Exception as e:
+                    st.session_state["ai_conflict_analysis"] = {"week": selected_week.isoformat(), "report": None, "error": str(e)}
+            ai_result = st.session_state.get("ai_conflict_analysis", {})
+            if ai_result.get("week") == selected_week.isoformat():
+                if ai_result.get("error"):
+                    st.error("AI rozbor se nepodařilo dokončit.")
+                elif ai_result.get("report"):
+                    with st.container(border=True):
+                        st.markdown(ai_result["report"])
+        else:
+            st.success("Kontrola úspěšná — můžete generovat rozvrh.")
+    elif not week_is_read_only:
+        st.caption("Spusťte kontrolu, abyste mohli pokračovat ke generování.")
 
-            safe_failure_outcome = {
-                "feasible": False,
-                "message": "Spuštění plánování se nezdařilo.",
-                "assigned_positions": 0,
-                "unassigned_positions": 0
-            }
+    # 2. Schedule generation and alternatives
+    st.subheader("2. Generování rozvrhu")
 
-            st.session_state["last_schedule_attempt"] = {
-                "week": selected_week.isoformat(),
-                "status": "Failed",
-                "failure_type": "execution_error",
-                "outcome": safe_failure_outcome
-            }
-
-            st.session_state["last_schedule_message"] = (
-                "Spuštění plánování se nezdařilo. "
-                "Před dalším pokusem zkontrolujte technickou chybu."
-            )
-
-            st.error(
-                "Běh plánování selhal. "
-                "Žádný rozvrh nebyl schválen ani zveřejněn."
-            )
-
-            st.caption("Podrobnosti technické chyby jsou dostupné v protokolu aplikace.")
-
-    last_attempt_display = st.session_state.get("last_schedule_attempt")
-    if last_attempt_display and last_attempt_display.get("week") == selected_week.isoformat():
-        if last_attempt_display.get("status") == "Feasible":
-            st.success("Plánování dokončeno — rozvrh byl vytvořen.")
-        elif last_attempt_display.get("status") in ("Infeasible", "Failed"):
-            st.error("Plánování nedokončeno — platný rozvrh nebyl vytvořen.")
-
-    # --------------------------------------
-    # Load run history for selected week
-    # --------------------------------------
     try:
         runs_response = (
             supabase.table("schedule_runs")
@@ -3023,602 +2926,227 @@ with schedule_tab:
             .order("run_id", desc=True)
             .execute()
         )
-
-        runs = pd.DataFrame(
-            runs_response.data or []
-        )
-
-    except Exception as e:
+        runs = pd.DataFrame(runs_response.data or [])
+    except Exception:
         runs = pd.DataFrame()
+        st.error("Nepodařilo se načíst historii generování.")
 
-        st.error(
-            "Nepodařilo se načíst historii plánování."
-        )
+    feasible_runs = (
+        runs[runs["run_status"] == "Feasible"].copy()
+        if not runs.empty and "run_status" in runs.columns
+        else pd.DataFrame()
+    )
+    if not feasible_runs.empty:
+        feasible_runs = feasible_runs.sort_values("run_id", ascending=False)
+    variant_count = len(feasible_runs)
+    can_generate_more = variant_count < 3
 
-        st.exception(e)
-
-    if not runs.empty:
-
-        st.divider()
-        st.subheader("Historie plánování" if is_czech else "Schedule Run History")
-
-        with st.expander("Historie vytvořených variant"):
-            history_columns = [
-                column for column in (
-                    "run_id", "run_status", "manager_approval_status",
-                    "assigned_positions", "unassigned_positions", "completed_at"
-                ) if column in runs.columns
-            ]
-            st.dataframe(
-                runs[history_columns],
-                use_container_width=True,
-                hide_index=True
-            )
-
-        feasible_runs = runs[
-            runs["run_status"] == "Feasible"
-        ]
-
-        if not feasible_runs.empty:
-
-            selected_run_id = st.selectbox(
-                "Zobrazit vytvořený rozvrh (ID běhu)",
-                feasible_runs["run_id"].astype(int).tolist(),
-                key="view_schedule_run"
-            )
-
+    if validation_ready and can_generate_more:
+        if st.button("Vygenerovat rozvrh" if variant_count == 0 else "Vygenerovat další variantu", type="primary", key="generate_weekly_schedule"):
+            run_id = None
+            st.session_state.pop("ai_planning_assistant", None)
             try:
-                assignment_response = (
-                    supabase.table("schedule_assignments")
-                    .select("*")
-                    .eq("run_id", int(selected_run_id))
-                    .order("work_date")
-                    .execute()
-                )
-
-                schedule_df = pd.DataFrame(
-                    assignment_response.data or []
-                )
-
-                if not schedule_df.empty:
-
-                    display_df = schedule_df.copy()
-
-                    display_df["work_date"] = pd.to_datetime(
-                        display_df["work_date"]
-                    ).dt.date
-
-                    st.subheader("Týdenní rozpis směn")
-                    render_schedule_grid(display_df, branches)
-
-                    selected_run = feasible_runs[
-                        feasible_runs["run_id"].astype(int)
-                        == int(selected_run_id)
-                    ].iloc[0]
-
-                    if (
-                        selected_run["manager_approval_status"] == "Not_Reviewed"
-                        and not week_is_read_only
-                    ):
-
-                        st.divider()
-                        st.subheader("Schválení manažerem" if is_czech else "Manager Approval")
-
-                        manager_comment = st.text_area(
-                            "Komentář manažera (nepovinný)",
-                            key=f"approval_comment_{selected_run_id}"
-                        )
-
-                        approve_col, reject_col = st.columns(2)
-
-                        with approve_col:
-
-                            if st.button(
-                                "Schválit rozvrh",
-                                type="primary",
-                                key=f"approve_{selected_run_id}"
-                            ):
-
-                                try:
-                                    approve_or_reject_run(
-                                        selected_run_id,
-                                        "Approved",
-                                        manager_comment
-                                    )
-
-                                    st.success(
-                                        "Rozvrh byl schválen. "
-                                        "Rozhodnutí bylo uloženo."
-                                    )
-
-                                    st.rerun()
-
-                                except Exception as e:
-                                    st.error(
-                                        "Nepodařilo se uložit schválení manažera."
-                                    )
-                                    st.exception(e)
-
-                        with reject_col:
-
-                            if st.button(
-                                "Zamítnout rozvrh",
-                                key=f"reject_{selected_run_id}"
-                            ):
-
-                                try:
-                                    approve_or_reject_run(
-                                        selected_run_id,
-                                        "Rejected",
-                                        manager_comment
-                                    )
-
-                                    st.warning(
-                                        "Rozvrh byl zamítnut. "
-                                        "Rozhodnutí bylo uloženo."
-                                    )
-
-                                    st.rerun()
-
-                                except Exception as e:
-                                    st.error(
-                                        "Nepodařilo se uložit zamítnutí manažera."
-                                    )
-                                    st.exception(e)
-
-                    else:
-                        st.info(
-                            "Rozhodnutí manažera: "
-                            f"{selected_run['manager_approval_status']}"
-                        )
-
-            except Exception as e:
-                st.error(
-                    "Nepodařilo se načíst vybraný rozvrh."
-                )
-
-                st.exception(e)
-
-with schedule_tab:
-    st.divider()
-    st.subheader("Analýza pomocí AI")
-    st.caption(
-        "Vyberte analýzu přímo zde — vedle kontroly a generování rozvrhu. "
-        "AI vysvětluje výsledky a doporučuje další kroky, sama rozvrh nemění."
-    )
-
-    # ----------------------------------
-    # AI CONFLICT ANALYSIS
-    # ----------------------------------
-    st.divider()
-    st.subheader("🤖 AI analýza konfliktů" if is_czech else "🤖 AI Conflict Analysis")
-
-    st.write(
-        "Gemini analyzuje výsledky kontroly, vysvětluje jejich dopad "
-        "a navrhuje manažerovi další kroky."
-    )
-
-    st.caption(
-        "Do Gemini se odesílají pouze anonymizované informace o kontrole. "
-        "Umělá inteligence nemění rozvrh ani databázi."
-    )
-
-    if st.button(
-        "Spustit AI analýzu konfliktů",
-        type="primary",
-        key="run_ai_conflict_analysis",
-        disabled=not bool(
-            st.session_state.get("validation_result")
-            and st.session_state["validation_result"].get("week") == selected_week.isoformat()
-        )
-    ):
-
-        try:
-            with st.spinner(
-                "Gemini analyzuje výsledky kontroly..."
-            ):
-
-                ai_report = generate_ai_conflict_analysis(
-                    issues,
-                    selected_week
-                )
-
-            st.session_state["ai_conflict_analysis"] = {
-                "week": selected_week.isoformat(),
-                "report": ai_report,
-                "error": None
-            }
-
-        except Exception as e:
-            st.session_state["ai_conflict_analysis"] = {
-                "week": selected_week.isoformat(),
-                "report": None,
-                "error": str(e)
-            }
-
-    ai_result = st.session_state.get(
-        "ai_conflict_analysis"
-    )
-
-    if (
-        ai_result
-        and ai_result.get("week") == selected_week.isoformat()
-    ):
-
-        if ai_result.get("error"):
-            st.error("Analýza konfliktů pomocí AI se nezdařila.")
-            st.code(ai_result["error"])
-
-        elif ai_result.get("report"):
-            with st.container(border=True):
-                st.caption("Výsledek AI · analýza konfliktů")
-                st.markdown(ai_result["report"])
-
-    st.subheader("🤖 AI asistent plánování" if is_czech else "🤖 AI Planning Assistant")
-
-    st.write(
-        "Pokud matematický optimalizátor nedokáže vytvořit platný rozvrh, "
-        "Gemini může analyzovat souhrnné údaje o plánování a navrhnout "
-        "alternativní postupy pro manažera."
-    )
-
-    st.caption(
-        "Umělá inteligence pouze navrhuje scénáře. Nemění "
-        "preference zaměstnanců, smlouvy, požadavky na směny ani záznamy v databázi."
-    )
-
-    last_attempt = st.session_state.get(
-        "last_schedule_attempt"
-    )
-
-    planning_available = bool(
-        last_attempt
-        and last_attempt.get("week") == selected_week.isoformat()
-        and last_attempt.get("status") in ("Infeasible", "Failed")
-    )
-
-    if planning_available:
-
-        st.warning(
-            "Poslední pokus o vytvoření rozvrhu pro tento týden nebyl úspěšný. "
-            "Můžete požádat AI asistenta plánování o analýzu situace."
-        )
-
-        if st.button(
-            "Spustit AI asistenta plánování" if is_czech else "Run AI Planning Assistant",
-            type="primary",
-            key="run_ai_planning_assistant"
-        ):
-
-            try:
-                with st.spinner(
-                    "Gemini analyzuje situaci při plánování..."
-                ):
-
-                    planning_report = generate_ai_planning_assistant(
-                        active_employees=active_employees,
-                        week_preferences=week_preferences,
-                        shift_requirements=shift_requirements,
-                        outcome=last_attempt["outcome"],
-                        selected_week=selected_week,
-                        failure_type=last_attempt["failure_type"]
+                run_id = create_schedule_run(selected_week)
+                with st.spinner("Generuji rozvrh…"):
+                    long_shift_history = load_long_shift_history(selected_week)
+                    outcome = run_scheduling_algorithm(
+                        active_employees, week_preferences, shift_requirements,
+                        branches, selected_week, long_shift_history=long_shift_history
                     )
-
-                st.session_state["ai_planning_assistant"] = {
-                    "week": selected_week.isoformat(),
-                    "report": planning_report,
-                    "error": None
-                }
-
+                if outcome["feasible"]:
+                    persist_schedule(run_id, outcome["assignments"])
+                    update_schedule_run(run_id, "Feasible", outcome["assigned_positions"], outcome["unassigned_positions"])
+                    st.session_state["last_schedule_run_id"] = int(run_id)
+                    st.session_state["last_schedule_attempt"] = {
+                        "week": selected_week.isoformat(), "status": "Feasible",
+                        "failure_type": None, "outcome": outcome
+                    }
+                else:
+                    update_schedule_run(run_id, "Infeasible", outcome["assigned_positions"], outcome["unassigned_positions"])
+                    st.session_state["last_schedule_run_id"] = int(run_id)
+                    st.session_state["last_schedule_attempt"] = {
+                        "week": selected_week.isoformat(), "status": "Infeasible",
+                        "failure_type": outcome.get("failure_type", "solver_infeasible"),
+                        "outcome": outcome
+                    }
+                st.session_state["last_schedule_message"] = outcome.get("message", "")
+                st.rerun()
             except Exception as e:
-                st.session_state["ai_planning_assistant"] = {
-                    "week": selected_week.isoformat(),
-                    "report": None,
-                    "error": str(e)
+                if run_id is not None:
+                    try:
+                        update_schedule_run(run_id, "Failed", 0, 0)
+                    except Exception:
+                        pass
+                st.session_state["last_schedule_attempt"] = {
+                    "week": selected_week.isoformat(), "status": "Failed",
+                    "failure_type": "execution_error",
+                    "outcome": {"feasible": False, "message": "Spuštění plánování se nezdařilo.", "assigned_positions": 0, "unassigned_positions": 0}
                 }
+                st.error("Generování se nezdařilo. Rozvrh nebyl schválen.")
 
-        planning_result = st.session_state.get(
-            "ai_planning_assistant"
-        )
+    elif validation_ready and variant_count >= 3:
+        st.caption("Jsou vytvořeny 3 úspěšné varianty — pro tento týden je dosažen limit.")
+    elif not validation_ready:
+        st.caption("Generování se odemkne po úspěšné kontrole týdenních údajů.")
 
-        if (
-            planning_result
-            and planning_result.get("week") == selected_week.isoformat()
-        ):
-
-            if planning_result.get("error"):
-                st.error("AI asistent plánování selhal.")
-                st.code(planning_result["error"])
-
-            elif planning_result.get("report"):
-                with st.container(border=True):
-                    st.caption("Výsledek AI · plánování")
-                    st.markdown(planning_result["report"])
-
-    else:
-        st.info(
-            "AI asistent plánování bude dostupný po neúspěšném "
-            "pokusu o vytvoření rozvrhu pro vybraný týden."
-        )
-
-    # --------------------------------------
-    # AI DECISION SUPPORT
-    # --------------------------------------
-    st.divider()
-    st.subheader("🤖 AI podpora rozhodování")
-
-    st.write(
-        "Porovnejte nedávné úspěšné varianty rozvrhu pomocí přehledných "
-        "provozních ukazatelů a získejte doporučení s podporou AI."
-    )
-
-    st.caption(
-        "Gemini obdrží souhrnné ukazatele a anonymizované informace o přiřazení "
-        "pouze počty rozdílů. ID zaměstnanců se do Gemini neodesílají. "
-        "AI žádný rozvrh neupravuje, nevybírá, neschvaluje ani nezveřejňuje."
-    )
-
-    if st.button(
-        "Spustit AI podporu rozhodování",
-        type="primary",
-        key="run_ai_decision_support"
-    ):
-        st.session_state.pop("ai_decision_support", None)
-
-        try:
-            recent_runs_response = (
-                supabase.table("schedule_runs")
-                .select("run_id,run_status,manager_approval_status,completed_at")
-                .eq("week_start_date", selected_week.isoformat())
-                .eq("run_status", "Feasible")
-                .order("run_id", desc=True)
-                .limit(5)
-                .execute()
-            )
-
-            recent_runs = recent_runs_response.data or []
-
-            if not recent_runs:
-                st.session_state["ai_decision_support"] = {
-                    "week": selected_week.isoformat(),
-                    "metrics": [],
-                    "report": None,
-                    "error": (
-                        "Pro vybraný týden nebyly nalezeny žádné úspěšné varianty rozvrhu "
-                        "pro vybraný týden."
-                    )
-                }
-            else:
-                comparison_metrics = []
-                assignments_by_run = {}
-
-                with st.spinner(
-                    "Počítají se ukazatele a skutečné rozdíly v přiřazení směn..."
-                ):
-                    for run in recent_runs:
-                        run_id = int(run["run_id"])
-
-                        assignments_response = (
-                            supabase.table("schedule_assignments")
-                            .select("*")
-                            .eq("run_id", run_id)
-                            .execute()
-                        )
-
-                        assignments_df = pd.DataFrame(
-                            assignments_response.data or []
-                        )
-                        assignments_by_run[run_id] = assignments_df
-
-                        metrics = calculate_decision_metrics(
-                            run_id=run_id,
-                            assignments=assignments_df,
+    last_attempt = st.session_state.get("last_schedule_attempt", {})
+    if last_attempt.get("week") == selected_week.isoformat():
+        if last_attempt.get("status") == "Feasible":
+            st.success("Rozvrh vytvořen.")
+        elif last_attempt.get("status") in ("Infeasible", "Failed"):
+            st.error("Platný rozvrh se nepodařilo vytvořit.")
+            if st.button("Požádat AI o rozbor problému", key="run_ai_planning_assistant", type="secondary"):
+                try:
+                    with st.spinner("AI analyzuje výsledek generování…"):
+                        report = generate_ai_planning_assistant(
                             active_employees=active_employees,
                             week_preferences=week_preferences,
-                            shift_requirements=shift_requirements
+                            shift_requirements=shift_requirements,
+                            outcome=last_attempt.get("outcome", {}),
+                            selected_week=selected_week,
+                            failure_type=last_attempt.get("failure_type", "solver_infeasible")
                         )
-
-                        metrics["manager_approval_status"] = (
-                            run.get("manager_approval_status")
-                            or "Nezaznamenáno"
-                        )
-                        comparison_metrics.append(metrics)
-
-                assignment_comparisons = []
-                run_ids = list(assignments_by_run.keys())
-                for index_a in range(len(run_ids)):
-                    for index_b in range(index_a + 1, len(run_ids)):
-                        run_a_id = run_ids[index_a]
-                        run_b_id = run_ids[index_b]
-                        assignment_comparisons.append(
-                            compare_schedule_assignments(
-                                run_a_id,
-                                assignments_by_run[run_a_id],
-                                run_b_id,
-                                assignments_by_run[run_b_id]
-                            )
-                        )
-
-                with st.spinner(
-                    "Gemini porovnává ukazatele rozvrhů a "
-                    "anonymizovaných rozdílů v přiřazení..."
-                ):
-                    decision_report = generate_ai_decision_support(
-                        comparison_metrics,
-                        selected_week,
-                        assignment_comparisons
-                    )
-
-                st.session_state["ai_decision_support"] = {
-                    "week": selected_week.isoformat(),
-                    "metrics": comparison_metrics,
-                    "assignment_comparisons": assignment_comparisons,
-                    "report": decision_report,
-                    "error": None
-                }
-
-        except Exception as e:
-            st.session_state["ai_decision_support"] = {
-                "week": selected_week.isoformat(),
-                "metrics": [],
-                "report": None,
-                "error": str(e)
-            }
-
-    decision_result = st.session_state.get("ai_decision_support")
-
-    if (
-        decision_result
-        and decision_result.get("week") == selected_week.isoformat()
-    ):
-        if decision_result.get("error"):
-            st.error("AI podpora rozhodování nedokázala dokončit porovnání.")
-            st.error(decision_result["error"])
-
-        else:
-            decision_metrics = decision_result.get("metrics", [])
-
-            if decision_metrics:
-                st.markdown("### Ukazatele variant rozvrhu")
-
-                summary_rows = []
-                for item in decision_metrics:
-                    preference = item["preference_match"]
-                    contracts = item["contract_compliance"]
-                    days_off = item["requested_days_off_compliance"]
-                    checks = item["constraint_checks"]
-
-                    summary_rows.append({
-                        "Varianta": item["variant"],
-                        "Schválení manažerem": {
-                            "Approved": "Schváleno",
-                            "Rejected": "Zamítnuto",
-                            "Not_Reviewed": "Nezkontrolováno",
-                            "Not recorded": "Nezaznamenáno"
-                        }.get(item["manager_approval_status"], item["manager_approval_status"]),
-                        "Obsazená místa": (
-                            f'{item["assigned_positions"]}/'
-                            f'{item["expected_positions"]}'
-                        ),
-                        "Pokrytí směn (%)": item["coverage_percent"],
-                        "Splnění preferencí (%)": preference["match_percent"],
-                        "Soulad s počtem pracovních dnů podle smlouvy": (
-                            f'{contracts["employees_meeting_exact_workdays"]}/'
-                            f'{contracts["employees_checked"]}'
-                        ),
-                        "Dodržení požadovaných dnů volna": (
-                            f'{days_off["employees_respecting_requested_days_off"]}/'
-                            f'{days_off["employees_checked"]}'
-                        ),
-                        "Čistý počet hodin": item["total_net_hours"],
-                        "Směny Long bez souhlasu": (
-                            checks["long_without_explicit_consent"]
-                        ),
-                        "Zaměstnanci s více směnami Long": (
-                            checks["employees_with_more_than_one_long_shift"]
-                        ),
-                        "Duplicitní směna zaměstnance v jednom dni": (
-                            checks["duplicate_employee_day_assignments"]
-                        )
-                    })
-
-                st.dataframe(
-                    pd.DataFrame(summary_rows),
-                    use_container_width=True,
-                    hide_index=True
-                )
-
-                assignment_comparisons = decision_result.get(
-                    "assignment_comparisons", []
-                )
-                if assignment_comparisons:
-                    st.markdown("### Rozdíly ve skutečném přiřazení směn")
-                    st.caption(
-                        "Párové porovnání uložených přiřazení podle data, "
-                        "pobočky, směny a zaměstnance. Identifikátory zaměstnanců "
-                        "se nezobrazují ani se neodesílají do Gemini."
-                    )
-
-                    assignment_rows = []
-                    for comparison in assignment_comparisons:
-                        assignment_rows.append({
-                            "Porovnávané běhy": comparison["comparison"],
-                            "Počet přiřazení (A / B)": (
-                                f'{comparison["total_assignments_run_a"]} / '
-                                f'{comparison["total_assignments_run_b"]}'
-                            ),
-                            "Směnová místa s odlišnými zaměstnanci": (
-                                comparison[
-                                    "slots_with_different_employee_assignments"
-                                ]
-                            ),
-                            "Změněná přiřazení zaměstnanců na směnová místa": (
-                                comparison[
-                                    "employee_to_slot_entries_changed"
-                                ]
-                            ),
-                            "Zaměstnanci se změněným týdenním rozvrhem": (
-                                comparison[
-                                    "employees_with_changed_weekly_schedules"
-                                ]
-                            ),
-                            "Kombinace data, pobočky a směny s odlišným obsazením": (
-                                comparison[
-                                    "date_branch_shift_buckets_with_different_staffing"
-                                ]
-                            ),
-                            "Skupiny směn pouze ve variantě A": (
-                                comparison["slot_groups_only_in_run_a"]
-                            ),
-                            "Skupiny směn pouze ve variantě B": (
-                                comparison["slot_groups_only_in_run_b"]
-                            )
-                        })
-
-                    st.dataframe(
-                        pd.DataFrame(assignment_rows),
-                        use_container_width=True,
-                        hide_index=True
-                    )
-                elif len(decision_metrics) == 1:
-                    st.info(
-                        "Je k dispozici pouze jedna úspěšná varianta. "
-                        "Porovnání skutečného přiřazení směn vyžaduje alespoň "
-                        "dvě varianty."
-                    )
-
-                for item in decision_metrics:
-                    with st.expander(
-                        f'{item["variant"]} — rozdělení směn a počet hodin'
-                    ):
-                        detail_rows = []
-                        for shift in SHIFT_ORDER:
-                            detail_rows.append({
-                                "Směna": shift,
-                                "Počet směn": item["shift_counts"][shift],
-                                "Čistý počet hodin": item["net_hours_by_shift"][shift]
-                            })
-                        st.dataframe(
-                            pd.DataFrame(detail_rows),
-                            use_container_width=True,
-                            hide_index=True
-                        )
-
-                if decision_result.get("report"):
+                    st.session_state["ai_planning_assistant"] = {"week": selected_week.isoformat(), "report": report, "error": None}
+                except Exception as e:
+                    st.session_state["ai_planning_assistant"] = {"week": selected_week.isoformat(), "report": None, "error": str(e)}
+            planning_result = st.session_state.get("ai_planning_assistant", {})
+            if planning_result.get("week") == selected_week.isoformat():
+                if planning_result.get("error"):
+                    st.error("AI rozbor se nepodařilo dokončit.")
+                elif planning_result.get("report"):
                     with st.container(border=True):
-                        st.caption("Výsledek AI · podpora rozhodování")
-                        st.markdown(decision_result["report"])
+                        st.markdown(planning_result["report"])
 
-                if len(decision_metrics) == 1:
-                    st.info(
-                        "Je k dispozici pouze jedna úspěšná varianta. "
-                        "Zpráva ji vyhodnotí, ale nelze provést "
-                        "smysluplné porovnání různých možností."
+    # Schedule history and selected variant
+    if not runs.empty:
+        with st.expander("Historie variant", expanded=False):
+            cols = [c for c in ("run_id", "run_status", "manager_approval_status", "assigned_positions", "unassigned_positions", "completed_at") if c in runs.columns]
+            st.dataframe(runs[cols], use_container_width=True, hide_index=True)
+
+    if not feasible_runs.empty:
+        run_ids = feasible_runs["run_id"].astype(int).tolist()
+        selected_run_id = st.selectbox("Zobrazit variantu", run_ids, format_func=lambda value: f"Varianta {run_ids.index(value)+1} · běh {value}", key="view_schedule_run")
+        try:
+            assignment_response = supabase.table("schedule_assignments").select("*").eq("run_id", int(selected_run_id)).order("work_date").execute()
+            schedule_df = pd.DataFrame(assignment_response.data or [])
+            if not schedule_df.empty:
+                display_df = schedule_df.copy()
+                display_df["work_date"] = pd.to_datetime(display_df["work_date"]).dt.date
+                st.subheader("Týdenní rozpis")
+                render_schedule_grid(display_df, branches)
+
+                selected_run = feasible_runs[feasible_runs["run_id"].astype(int) == int(selected_run_id)].iloc[0]
+                if selected_run.get("manager_approval_status") == "Not_Reviewed" and not week_is_read_only:
+                    manager_comment = st.text_area("Komentář manažera (nepovinný)", key=f"approval_comment_{selected_run_id}")
+                    col_a, col_b = st.columns(2)
+                    with col_a:
+                        if st.button("Schválit rozvrh", type="primary", key=f"approve_{selected_run_id}"):
+                            try:
+                                approve_or_reject_run(selected_run_id, "Approved", manager_comment)
+                                st.success("Rozvrh byl schválen.")
+                                st.rerun()
+                            except Exception:
+                                st.error("Schválení se nepodařilo uložit.")
+                    with col_b:
+                        if st.button("Zamítnout rozvrh", key=f"reject_{selected_run_id}"):
+                            try:
+                                approve_or_reject_run(selected_run_id, "Rejected", manager_comment)
+                                st.warning("Rozvrh byl zamítnut.")
+                                st.rerun()
+                            except Exception:
+                                st.error("Zamítnutí se nepodařilo uložit.")
+                else:
+                    st.caption(f"Stav schválení: {selected_run.get('manager_approval_status', 'Nezaznamenáno')}")
+        except Exception:
+            st.error("Vybraný rozvrh se nepodařilo načíst.")
+
+    # 3. Compare successful alternatives with AI only when there are at least two.
+    if len(feasible_runs) >= 2:
+        st.subheader("3. Porovnání variant")
+        if st.button("Porovnat varianty pomocí AI", type="primary", key="run_ai_decision_support"):
+            try:
+                comparison_metrics = []
+                assignments_by_run = {}
+                for _, run in feasible_runs.head(3).iterrows():
+                    rid = int(run["run_id"])
+                    assignment_response = supabase.table("schedule_assignments").select("*").eq("run_id", rid).order("work_date").execute()
+                    assignments_df = pd.DataFrame(assignment_response.data or [])
+                    assignments_by_run[rid] = assignments_df
+                    metrics = calculate_decision_metrics(
+                        run_id=rid, assignments=assignments_df,
+                        active_employees=active_employees,
+                        week_preferences=week_preferences,
+                        shift_requirements=shift_requirements
                     )
+                    metrics["manager_approval_status"] = run.get("manager_approval_status") or "Nezaznamenáno"
+                    comparison_metrics.append(metrics)
+                assignment_comparisons = []
+                run_ids_for_compare = list(assignments_by_run.keys())
+                for i in range(len(run_ids_for_compare)):
+                    for j in range(i + 1, len(run_ids_for_compare)):
+                        a_id, b_id = run_ids_for_compare[i], run_ids_for_compare[j]
+                        assignment_comparisons.append(compare_schedule_assignments(a_id, assignments_by_run[a_id], b_id, assignments_by_run[b_id]))
+                with st.spinner("AI stručně porovnává varianty…"):
+                    report = generate_ai_decision_support(comparison_metrics, selected_week, assignment_comparisons)
+                st.session_state["ai_decision_support"] = {
+                    "week": selected_week.isoformat(), "metrics": comparison_metrics,
+                    "assignment_comparisons": assignment_comparisons, "report": report, "error": None
+                }
+            except Exception as e:
+                st.session_state["ai_decision_support"] = {
+                    "week": selected_week.isoformat(), "metrics": [],
+                    "report": None, "error": str(e)
+                }
+        decision = st.session_state.get("ai_decision_support", {})
+        if decision.get("week") == selected_week.isoformat():
+            if decision.get("error"):
+                st.error("Porovnání AI se nepodařilo dokončit.")
             else:
-                st.info(
-                    "Nejsou k dispozici žádné ukazatele rozvrhů k porovnání."
-                )
+                metrics = decision.get("metrics", [])
+                if metrics:
+                    rows = []
+                    for m in metrics:
+                        rows.append({
+                            "Varianta": m["variant"],
+                            "Pokrytí směn (%)": m["coverage_percent"],
+                            "Preference splněny (%)": m["preference_match"]["match_percent"],
+                            "Denní odpočinek 11 h": f'{m["daily_rest_compliance"]["employees_meeting_minimum_rest"]}/{m["daily_rest_compliance"]["employees_checked"]}',
+                            "Týdenní odpočinek 35 h": f'{m["weekly_rest_compliance"]["employees_meeting_minimum_rest"]}/{m["weekly_rest_compliance"]["employees_checked"]}',
+                            "Pracovní dny dle smlouvy": f'{m["contract_compliance"]["employees_meeting_exact_workdays"]}/{m["contract_compliance"]["employees_checked"]}',
+                            "Požadované volno": f'{m["requested_days_off_compliance"]["employees_respecting_requested_days_off"]}/{m["requested_days_off_compliance"]["employees_checked"]}',
+                            "Čisté hodiny celkem": m["total_net_hours"],
+                            "Rozpětí hodin na zaměstnance": m["hours_distribution"]["range_hours_per_employee"],
+                            "Long bez souhlasu": m["constraint_checks"]["long_without_explicit_consent"],
+                            "Více směn Long": m["constraint_checks"]["employees_with_more_than_one_long_shift"],
+                            "Více směn za den": m["constraint_checks"]["duplicate_employee_day_assignments"]
+                        })
+                    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+                    chart_rows = []
+                    for m in metrics:
+                        chart_rows.append({
+                            "Varianta": m["variant"],
+                            "Pokrytí směn (%)": m["coverage_percent"] or 0,
+                            "Preference splněny (%)": m["preference_match"]["match_percent"] or 0,
+                            "Denní odpočinek (%)": (m["daily_rest_compliance"]["employees_meeting_minimum_rest"] / m["daily_rest_compliance"]["employees_checked"] * 100) if m["daily_rest_compliance"]["employees_checked"] else 0,
+                            "Týdenní odpočinek (%)": (m["weekly_rest_compliance"]["employees_meeting_minimum_rest"] / m["weekly_rest_compliance"]["employees_checked"] * 100) if m["weekly_rest_compliance"]["employees_checked"] else 0
+                        })
+                    st.bar_chart(pd.DataFrame(chart_rows).set_index("Varianta"))
+                    if decision.get("report"):
+                        with st.container(border=True):
+                            st.markdown(decision["report"])
+                    with st.expander("Další ukazatele a rozdíly v přiřazení"):
+                        for m in metrics:
+                            st.markdown(f"**{m['variant']}** — směny: {m['shift_counts']}; hodiny podle směny: {m['net_hours_by_shift']}")
+                        for comp in decision.get("assignment_comparisons", []):
+                            st.write(comp)
+    elif len(feasible_runs) == 1:
+        st.caption("Po vytvoření alespoň dvou variant bude dostupné jejich porovnání pomocí AI.")
+
+# ==========================================
+# 10. FOOTER
+# ==========================================
+st.divider()
+st.caption("Plánovač směn s AI | Manažerský přehled")
 
 # ==========================================
 # 10. FOOTER
