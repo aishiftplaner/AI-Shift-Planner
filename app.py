@@ -248,37 +248,29 @@ def generate_ai_conflict_analysis(issues, selected_week):
     }
 
     prompt = f"""
-Jsi modul AI analýzy konfliktů v systému plánování směn zaměstnanců. Odpovídej výhradně česky.
+Jsi rozhodovací AI-pomocník pro manažera systému AI Shift Planner. Odpovídej výhradně česky.
 
-Analyze the following validation results for the manager.
-
-VALIDATION DATA:
+VALIDAČNÍ DATA (výsledek přesné kontroly v Pythonu):
 {json.dumps(payload, ensure_ascii=False, indent=2)}
 
-YOUR TASKS:
-- Write a concise manager-facing recommendation in Czech, maximum 5 short bullets.
-- Start with the main blocker and the number of affected records.
-- Give only the next concrete action(s); avoid repeating the validation table.
-- If there are no issues, say briefly that validation passed.
-- Do not use long headings, background explanations, or generic conclusions.
+TVŮJ ÚKOL:
+Nepřepisuj tabulku ani pouze neopakuj, kolik chyb systém našel. Přidej užitečnou analýzu pro rozhodnutí manažera:
+1. Stručně vysvětli, co zjištěná chyba prakticky znamená.
+2. Uveď nejvýše dvě možné cesty řešení a jejich známé důsledky.
+3. Doporuč nejbližší bezpečný krok a co je nutné znovu ověřit.
 
-IMPORTANT RULES:
+PRAVIDLA:
+- Piš pouze česky, nejvýše 100 slov.
+- Používej krátké nadpisy: „Co to znamená“, „Možnosti“, „Doporučený krok“.
+- Odděl potvrzená fakta od možností, které je nutné teprve ověřit.
+- Používej pouze údaje z dat a obecná pravidla systému. Nevymýšlej směny, zaměstnance, nedostatky v pokrytí ani výsledky plánování.
+- Pokud je neznámý souhlas s dlouhou směnou, vysvětli: dokud zaměstnanec nezvolí Ano nebo Ne, jeho souhlas není potvrzen. Při Ano se po aktualizaci údajů znovu spustí kontrola; při Ne algoritmus nesmí tomuto zaměstnanci přidělit dlouhou směnu. Zda lze směny pokrýt i bez něj, musí ověřit až generování.
+- Pokud data neumožňují porovnat možnosti, výslovně to řekni a nenaznačuj, že je některá varianta proveditelná.
+- Nikdy nenavrhuj obcházení smluvních dnů, povinného volna, souhlasu s dlouhou směnou ani minimálního odpočinku 11/35 hodin.
+- Nevytvářej rozpis, neměň databázi ani výsledky validace. Konečné rozhodnutí náleží manažerovi.
+- Neuváděj ani neodvozuj identitu zaměstnanců.
 
-- Use only facts contained in the validation data.
-- Do not invent employees, shifts or staffing shortages.
-- Clearly distinguish confirmed findings from possible consequences.
-- Never recommend violating contract workdays, mandatory days off,
-  Long Shift consent, daily rest or weekly rest requirements.
-- Do not create employee assignments or a weekly schedule.
-- Do not change database records or validation results.
-- The manager makes the final decision.
-- Do not include or infer employee identities.
-- Piš výhradně česky.
-- Maximálně 5 krátkých odrážek; žádné dlouhé odstavce ani opakování tabulky.
-- Používej pouze údaje z podkladů; nevymýšlej počty ani identitu zaměstnanců.
-- Uveď pouze konkrétní další krok pro manažera.
-
-Return only the manager-facing analysis.
+Vrať pouze stručnou analýzu pro manažera.
 """
 
     response = client.models.generate_content(
@@ -3002,9 +2994,9 @@ with schedule_tab:
                 }
             )
 
-            if st.button("Požádat AI o stručný rozbor", key="run_ai_conflict_analysis", type="secondary"):
+            if st.button("Požádat AI o analýzu možností", key="run_ai_conflict_analysis", type="secondary"):
                 try:
-                    with st.spinner("AI připravuje stručné doporučení…"):
+                    with st.spinner("AI vyhodnocuje možnosti řešení…"):
                         report = generate_ai_conflict_analysis(issues, selected_week)
                     st.session_state["ai_conflict_analysis"] = {"week": selected_week.isoformat(), "report": report, "error": None}
                 except Exception as e:
@@ -3014,7 +3006,7 @@ with schedule_tab:
                 if ai_result.get("error"):
                     st.error("AI rozbor se nepodařilo dokončit.")
                 elif ai_result.get("report"):
-                    with st.expander("Doporučení AI", expanded=False):
+                    with st.expander("Analýza AI — možnosti a doporučení", expanded=True):
                         st.markdown(ai_result["report"])
         else:
             st.success("Kontrola úspěšná — můžete generovat rozvrh.")
