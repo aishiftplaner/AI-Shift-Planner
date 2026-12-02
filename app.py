@@ -186,7 +186,7 @@ def test_gemini_connection():
 # ==========================================
 # 2.2. AI CONFLICT ANALYSIS
 # ==========================================
-def generate_ai_conflict_analysis(issues, selected_week):
+def generate_ai_conflict_analysis(issues, selected_week, scenario_result=None):
     """
     Gemini explains validation findings and proposes manager actions.
 
@@ -244,7 +244,11 @@ def generate_ai_conflict_analysis(issues, selected_week):
         "week_start_date": selected_week.isoformat(),
         "total_issues": len(issues),
         "severity_counts": severity_counts,
-        "grouped_issues": safe_issues
+        "grouped_issues": safe_issues,
+        "deterministic_scenario_test": scenario_result or {
+            "status": "not_run",
+            "reason": "Scénář nebylo možné bezpečně ověřit."
+        }
     }
 
     prompt = f"""
@@ -254,23 +258,24 @@ VALIDAČNÍ DATA (výsledek přesné kontroly v Pythonu):
 {json.dumps(payload, ensure_ascii=False, indent=2)}
 
 TVŮJ ÚKOL:
-Nepřepisuj tabulku ani pouze neopakuj, kolik chyb systém našel. Přidej užitečnou analýzu pro rozhodnutí manažera:
-1. Stručně vysvětli, co zjištěná chyba prakticky znamená.
-2. Uveď nejvýše dvě možné cesty řešení a jejich známé důsledky.
-3. Doporuč nejbližší bezpečný krok a co je nutné znovu ověřit.
+Neopakuj validační tabulku. Vyhodnoť skutečný výsledek scénářového testu z Pythonu a pomoz manažerovi zvolit další krok.
+- Uveď, co scénářový test skutečně ověřil.
+- Pokud test proběhl, vysvětli jeho výsledek a provozní kompromis.
+- Pokud test neproběhl, jasně řekni proč a nevydávej hypotézu za výsledek.
+- Navrhni nejvýše dvě možnosti a jeden doporučený další krok.
 
 PRAVIDLA:
-- Piš pouze česky, nejvýše 100 slov.
-- Používej krátké nadpisy: „Co to znamená“, „Možnosti“, „Doporučený krok“.
-- Odděl potvrzená fakta od možností, které je nutné teprve ověřit.
-- Používej pouze údaje z dat a obecná pravidla systému. Nevymýšlej směny, zaměstnance, nedostatky v pokrytí ani výsledky plánování.
-- Pokud je neznámý souhlas s dlouhou směnou, vysvětli: dokud zaměstnanec nezvolí Ano nebo Ne, jeho souhlas není potvrzen. Při Ano se po aktualizaci údajů znovu spustí kontrola; při Ne algoritmus nesmí tomuto zaměstnanci přidělit dlouhou směnu. Zda lze směny pokrýt i bez něj, musí ověřit až generování.
-- Pokud data neumožňují porovnat možnosti, výslovně to řekni a nenaznačuj, že je některá varianta proveditelná.
-- Nikdy nenavrhuj obcházení smluvních dnů, povinného volna, souhlasu s dlouhou směnou ani minimálního odpočinku 11/35 hodin.
-- Nevytvářej rozpis, neměň databázi ani výsledky validace. Konečné rozhodnutí náleží manažerovi.
-- Neuváděj ani neodvozuj identitu zaměstnanců.
+- Piš výhradně česky, maximálně 90 slov.
+- Začni jedním ze stavů: „Scénář je proveditelný“, „Scénář není proveditelný“ nebo „Proveditelnost zatím nelze určit“.
+- Rozlišuj výsledek optimalizačního testu od doporučení AI.
+- Používej pouze validační data a výsledek deterministického testu. Nevymýšlej pokrytí, směny ani dopady.
+- Test „všichni zaměstnanci s neznámým souhlasem = Ne“ je pouze hypotetická simulace; nesmí měnit skutečné preference ani databázi.
+- Pokud simulace vyšla jako proveditelná, řekni, že solver našel rozvrh pouze za předpokladu, že všichni s neznámým souhlasem dlouhou směnu odmítnou. Neznamená to, že zaměstnanci skutečně odmítli.
+- Pokud simulace nevyšla, netvrď, že plán je nemožný za všech okolností; jde pouze o testovaný scénář.
+- Nikdy nenavrhuj obcházení smluvních dnů, povinného volna, souhlasu ani minimálního odpočinku 11/35 hodin.
+- Neměň databázi, preference, validační výsledky ani rozvrh. Konečné rozhodnutí náleží manažerovi.
 
-Vrať pouze stručnou analýzu pro manažera.
+Vrať pouze stručný výstup s nadpisy „Výsledek scénáře“, „Co z toho plyne“ a „Další krok“.
 """
 
     response = client.models.generate_content(
@@ -2996,9 +3001,45 @@ with schedule_tab:
 
             if st.button("Požádat AI o analýzu možností", key="run_ai_conflict_analysis", type="secondary"):
                 try:
-                    with st.spinner("AI vyhodnocuje možnosti řešení…"):
-                        report = generate_ai_conflict_analysis(issues, selected_week)
-                    st.session_state["ai_conflict_analysis"] = {"week": selected_week.isoformat(), "report": report, "error": None}
+                    scenario_result = {
+                        "status": "not_run",
+                        "reason": "V datech jsou i jiné validační problémy; nejprve je nutné je opravit."
+                    }
+                    issue_types = {str(item.get("issue_type", "")) for item in issues}
+                    if issue_types == {"UNKNOWN_LONG_SHIFT_CONSENT"} and "long_shift_consent" in week_preferences.columns:
+                        scenario_preferences = week_preferences.copy()
+                        unknown_mask = (
+                            scenario_preferences["long_shift_consent"]
+                            .astype(str).str.strip().str.lower().isin(["unknown", ""])
+                        )
+                        scenario_preferences.loc[unknown_mask, "long_shift_consent"] = "No"
+                        try:
+                            with st.spinner("Python ověřuje hypotetický scénář…"):
+                                scenario_outcome = run_scheduling_algorithm(
+                                    active_employees,
+                                    scenario_preferences,
+                                    shift_requirements,
+                                    branches,
+                                    selected_week,
+                                    long_shift_history=load_long_shift_history(selected_week)
+                                )
+                            scenario_result = {
+                                "status": "feasible" if scenario_outcome.get("feasible") else "infeasible",
+                                "assumption": "Všichni zaměstnanci s neznámým souhlasem hypoteticky volí Ne.",
+                                "assigned_positions": int(scenario_outcome.get("assigned_positions", 0)),
+                                "unassigned_positions": int(scenario_outcome.get("unassigned_positions", 0)),
+                                "solver_message": str(scenario_outcome.get("message", ""))[:500]
+                            }
+                        except Exception as scenario_error:
+                            scenario_result = {
+                                "status": "test_error",
+                                "reason": str(scenario_error)[:500]
+                            }
+                    with st.spinner("AI vyhodnocuje výsledek scénáře a možnosti manažera…"):
+                        report = generate_ai_conflict_analysis(
+                            issues, selected_week, scenario_result=scenario_result
+                        )
+                    st.session_state["ai_conflict_analysis"] = {"week": selected_week.isoformat(), "report": report, "scenario": scenario_result, "error": None}
                 except Exception as e:
                     st.session_state["ai_conflict_analysis"] = {"week": selected_week.isoformat(), "report": None, "error": str(e)}
             ai_result = st.session_state.get("ai_conflict_analysis", {})
@@ -3006,7 +3047,7 @@ with schedule_tab:
                 if ai_result.get("error"):
                     st.error("AI rozbor se nepodařilo dokončit.")
                 elif ai_result.get("report"):
-                    with st.expander("Analýza AI — možnosti a doporučení", expanded=True):
+                    with st.expander("Analýza AI — výsledek scénáře a doporučení", expanded=True):
                         st.markdown(ai_result["report"])
         else:
             st.success("Kontrola úspěšná — můžete generovat rozvrh.")
