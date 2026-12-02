@@ -32,17 +32,26 @@ def apply_light_theme():
         <style>
         :root {
             color-scheme: light;
-            --text-color: #1F2937;
-            --background-color: #F5F7FB;
+            --text-color: #172554;
+            --background-color: #F3F7FF;
             --secondary-background-color: #FFFFFF;
             --primary-color: #2563EB;
         }
         html, body, [data-testid="stAppViewContainer"] {
-            background: #F5F7FB !important;
-            color: #1F2937 !important;
+            background: #F3F7FF !important;
+            color: #172554 !important;
         }
         [data-testid="stHeader"] {
-            background: rgba(245,247,251,0.96) !important;
+            background: rgba(243,247,255,0.96) !important;
+        }
+        [data-testid="stAppViewContainer"] h1,
+        [data-testid="stAppViewContainer"] h2,
+        [data-testid="stAppViewContainer"] h3 {
+            color: #163A70 !important;
+        }
+        [data-testid="stAppViewContainer"] h2 {
+            border-bottom: 2px solid #D7E7FF;
+            padding-bottom: 0.3rem;
         }
         .stApp, .stApp p, .stApp label, .stApp h1, .stApp h2,
         .stApp h3, .stApp h4, .stApp [data-testid="stMarkdownContainer"],
@@ -52,11 +61,11 @@ def apply_light_theme():
             color: #1F2937 !important;
         }
         [data-testid="stMetric"] {
-            background: #FFFFFF !important;
-            border: 1px solid #DCE3ED !important;
+            background: linear-gradient(135deg, #FFFFFF 0%, #F0F6FF 100%) !important;
+            border: 1px solid #C9DDFB !important;
             padding: 16px !important;
-            border-radius: 12px !important;
-            box-shadow: 0 1px 3px rgba(15,23,42,0.04);
+            border-radius: 14px !important;
+            box-shadow: 0 3px 12px rgba(37,99,235,0.08);
         }
         [data-testid="stTabs"] button {
             color: #334155 !important;
@@ -66,11 +75,13 @@ def apply_light_theme():
         }
         [data-testid="stTabs"] button[aria-selected="true"] {
             color: #1D4ED8 !important;
+            border-bottom: 3px solid #3B82F6 !important;
         }
         [data-testid="stExpander"] {
             background: #FFFFFF !important;
-            border: 1px solid #DCE3ED !important;
-            border-radius: 12px !important;
+            border: 1px solid #C9DDFB !important;
+            border-radius: 14px !important;
+            box-shadow: 0 2px 8px rgba(37,99,235,0.06);
         }
         [data-testid="stDataFrame"] {
             background: #FFFFFF !important;
@@ -105,9 +116,18 @@ def apply_light_theme():
             font-weight: 600 !important;
         }
         [data-testid="stButton"] button[kind="primary"] {
-            background: #2563EB !important;
+            background: linear-gradient(90deg, #2563EB, #0EA5E9) !important;
             color: #FFFFFF !important;
             border-color: #2563EB !important;
+            box-shadow: 0 3px 10px rgba(37,99,235,0.20);
+        }
+        [data-testid="stButton"] button:hover {
+            border-color: #0EA5E9 !important;
+            color: #1D4ED8 !important;
+        }
+        [data-testid="stAlert"] {
+            border-left-width: 6px !important;
+            border-radius: 12px !important;
         }
         </style>
         """,
@@ -2934,22 +2954,52 @@ with schedule_tab:
                 if str(issue.get("severity", "")).lower() == "critical"
             )
             st.markdown(
-                f"**{len(issues)} problémů · {critical_count} kritických**  "
-                f"\n\nGenerování je zablokováno, dokud nebudou opraveny."
+                f'<div style="background:linear-gradient(90deg,#FFF1F2,#FFF7ED);'
+                f'border:1px solid #FDA4AF;border-left:7px solid #E11D48;'
+                f'border-radius:14px;padding:14px 18px;margin:10px 0 16px 0;">'
+                f'<div style="font-size:1.15rem;font-weight:700;color:#9F1239;">'
+                f'{len(issues)} problémů <span style="color:#64748B;font-weight:400;">|</span> '
+                f'{critical_count} kritických</div>'
+                f'<div style="color:#881337;margin-top:4px;">Generování je do vyřešení problémů zablokováno.</div>'
+                f'</div>',
+                unsafe_allow_html=True
             )
+            # Překlad známých validačních typů do češtiny; interní kódy zůstávají v databázi beze změny.
+            issue_text_cs = {
+                "INVALID_CONTRACT": ("Údaje o úvazku nesouhlasí", "Zkontrolujte počet pracovních dnů a dnů volna v údajích zaměstnance."),
+                "MISSING_SUBMISSION": ("Chybí týdenní preference", "Požádejte zaměstnance o vyplnění formuláře."),
+                "INVALID_SUBMISSION_STATUS": ("Žádost není potvrzena", "Zkontrolujte stav odevzdání žádosti."),
+                "INVALID_DAYS_OFF": ("Chybí dny volna nebo mají chybný formát", "Požádejte zaměstnance o opětovné zadání dnů volna."),
+                "WRONG_DAYS_OFF_COUNT": ("Nesouhlasí počet dnů volna s úvazkem", "Požádejte zaměstnance o výběr správného počtu dnů volna."),
+                "DUPLICATE_DAYS": ("Stejný den volna je uveden vícekrát", "Opravte výběr dnů volna."),
+                "INVALID_WEEKDAY": ("Je uveden neplatný den v týdnu", "Použijte platné názvy dnů v týdnu."),
+                "INVALID_SHIFT_PREFERENCE": ("Chybí platná preference směny", "Požádejte zaměstnance o výběr platné preference směny."),
+                "INVALID_LONG_SHIFT_CONSENT": ("Chybí platné vyjádření k dlouhé směně", "Požádejte zaměstnance o potvrzení Ano nebo Ne."),
+                "UNKNOWN_LONG_SHIFT_CONSENT": ("Není potvrzen souhlas s dlouhou směnou", "Požádejte zaměstnance o výběr Ano nebo Ne."),
+            }
+            severity_cs = {"Critical": "Kritická", "Warning": "Upozornění", "Info": "Informace"}
             issue_rows = []
-            for group in issue_groups.values():
+            for issue_type, group in issue_groups.items():
+                title, action = issue_text_cs.get(
+                    issue_type,
+                    (group["description"], group["action"])
+                )
                 issue_rows.append({
-                    "Problém": group["description"],
-                    "Závažnost": group["severity"],
+                    "Problém": title,
+                    "Závažnost": severity_cs.get(group["severity"], group["severity"]),
                     "Počet": len(group["employees"]),
                     "Zaměstnanci": ", ".join(group["employees"]) or "—",
-                    "Doporučený krok": group["action"]
+                    "Doporučený krok": action
                 })
             st.dataframe(
                 pd.DataFrame(issue_rows),
                 use_container_width=True,
-                hide_index=True
+                hide_index=True,
+                column_config={
+                    "Počet": st.column_config.NumberColumn("Počet", format="%d"),
+                    "Zaměstnanci": st.column_config.TextColumn("Dotčení zaměstnanci", width="medium"),
+                    "Doporučený krok": st.column_config.TextColumn("Doporučený krok", width="large"),
+                }
             )
 
             if st.button("Požádat AI o stručný rozbor", key="run_ai_conflict_analysis", type="secondary"):
@@ -2964,7 +3014,7 @@ with schedule_tab:
                 if ai_result.get("error"):
                     st.error("AI rozbor se nepodařilo dokončit.")
                 elif ai_result.get("report"):
-                    with st.expander("AI doporučení", expanded=True):
+                    with st.expander("Doporučení AI", expanded=False):
                         st.markdown(ai_result["report"])
         else:
             st.success("Kontrola úspěšná — můžete generovat rozvrh.")
