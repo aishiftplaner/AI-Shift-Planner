@@ -3184,32 +3184,25 @@ with schedule_tab:
                                 "zaměstnanci souhlasí."
                             )
 
-                        st.markdown("#### Kolik kombinací fungovalo?")
+                        st.markdown("#### Výsledky podle počtu odpovědí Ano")
                         st.caption(
-                            "Vodorovná osa = počet zaměstnanců, kteří hypoteticky zvolili Ano. "
-                            "Výška barevného sloupce = počet různých kombinací odpovědí."
+                            "Každý sloupec představuje počet různých kombinací odpovědí. "
+                            "Barvy a počty jsou rozdělené podle výsledku MILP."
                         )
 
                         chart_rows = []
                         for item in summary_rows:
                             chart_rows.append({
-                                "Počet odpovědí Ano": str(item["yes_count"]),
-                                "Rozvrh lze sestavit": int(item["feasible"]),
-                                "Rozvrh nelze sestavit": int(item["infeasible"]),
-                                "Výsledek není znám": int(item["unknown"])
+                                "Počet souhlasů Ano": str(item["yes_count"]),
+                                "Proveditelné": int(item["feasible"]),
+                                "Neproveditelné": int(item["infeasible"]),
+                                "Neurčené": int(item["unknown"])
                             })
                         if chart_rows:
-                            chart_df = pd.DataFrame(chart_rows).set_index("Počet odpovědí Ano")
-                            st.bar_chart(
-                                chart_df,
-                                color=["#16A34A", "#DC2626", "#64748B"],
-                                stack="zero",
-                                use_container_width=True
-                            )
-                            st.caption(
-                                "Zelená = MILP našel řešení · červená = MILP prokázal, že řešení neexistuje "
-                                "· šedá = výsledek je neznámý (např. kvůli časovému limitu)."
-                            )
+                            chart_df = pd.DataFrame(chart_rows).set_index("Počet souhlasů Ano")
+                            # Keep chart API compatible with older Streamlit Cloud versions.
+                            # The previous color/stack/use_container_width arguments caused a runtime error.
+                            st.bar_chart(chart_df)
 
                         st.markdown("#### Přesné počty podle počtu souhlasů")
                         detail_df = pd.DataFrame([
@@ -3238,9 +3231,49 @@ with schedule_tab:
                             st.caption(
                                 "Není potvrzen počet souhlasů, od kterého by fungovaly úplně všechny kombinace."
                             )
+
+                        # Employee IDs come from the actual validation issue records.
+                        unknown_employee_ids = sorted({
+                            str(item.get("employee_id"))
+                            for item in issues
+                            if str(item.get("issue_type", "")) == "UNKNOWN_LONG_SHIFT_CONSENT"
+                            and item.get("employee_id") not in (None, "")
+                        })
+
+                        # Manager-facing action summary: translate solver results into a clear next step.
+                        if feasible_total == 0 and unknown_total == 0:
+                            st.error(
+                                "Co to znamená: žádná z otestovaných kombinací nevedla k platnému rozvrhu. "
+                                "Ani hypotetické Ano od všech pěti zaměstnanců samo o sobě problém nevyřešilo."
+                            )
+                            st.markdown("**Co má udělat manažer teď:**")
+                            st.markdown(
+                                "1. Zjistit skutečnou odpověď každého z pěti zaměstnanců: "
+                                + ", ".join(unknown_employee_ids)
+                                + ".\n"
+                                "2. Zapsat odpovědi do formuláře a spustit kontrolu znovu.\n"
+                                "3. Pokud plánování zůstane zablokované, řešit další omezení "
+                                "(kapacitu směn, smluvní pracovní dny, povinné volno a odpočinek)."
+                            )
+                            st.warning(
+                                "Důležité: není správné požadovat souhlas od všech pěti jako podmínku úspěchu. "
+                                "Test ukázal, že samotný počet souhlasů nestačí; je nutné zjistit skutečné odpovědi "
+                                "a následně diagnostikovat další příčiny."
+                            )
+                        elif feasible_total > 0:
+                            st.success(
+                                "Co to znamená: alespoň jedna kombinace odpovědí umožnila sestavit rozvrh. "
+                                "Níže uvedený minimální počet není zárukou pro libovolnou skupinu zaměstnanců."
+                            )
+                        elif unknown_total > 0:
+                            st.warning(
+                                "Co to znamená: výsledek zatím není jistý. Část kombinací solver nestihl "
+                                "vyhodnotit, proto z nich nelze vyvozovat, kolik souhlasů bude stačit."
+                            )
+
                     elif scenario_data.get("status") in ("not_run", "test_error"):
                         st.info(scenario_data.get("reason", "Scénářový test nebyl proveden."))
-                    with st.expander("Závěr AI a doporučení", expanded=True):
+                    with st.expander("Podrobná analýza AI", expanded=False):
                         st.markdown(ai_result["report"])
         else:
             st.success("Kontrola úspěšná — můžete generovat rozvrh.")
