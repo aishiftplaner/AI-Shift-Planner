@@ -5,6 +5,7 @@ import numpy as np
 import json
 import io
 import unicodedata
+from itertools import combinations
 
 from supabase import create_client
 from google import genai
@@ -184,6 +185,121 @@ def test_gemini_connection():
 
 
 # ==========================================
+# 2.1.5. CONSENT SCENARIO SWEEP
+# ==========================================
+def run_consent_scenario_sweep(
+    active_employees,
+    week_preferences,
+    shift_requirements,
+    branches,
+    selected_week,
+    long_shift_history=None,
+    solver_time_limit=2.0
+):
+    """Test every Yes/No combination for employees whose consent is Unknown.
+
+    This is a read-only simulation: it works on copies and never writes to Supabase.
+    A solver timeout is reported as unknown, never as infeasible.
+    """
+    prefs = week_preferences.copy().reset_index(drop=True)
+    consent = prefs["long_shift_consent"].fillna("Unknown").astype(str).str.strip()
+    unknown_indices = [i for i, value in enumerate(consent) if value.lower() in ("unknown", "")]
+    if not unknown_indices:
+        return {
+            "status": "not_needed",
+            "unknown_count": 0,
+            "rows": [],
+            "reason": "Žádní zaměstnanci s neznámým souhlasem nebyli nalezeni."
+        }
+    if len(unknown_indices) > 8:
+        return {
+            "status": "not_run",
+            "unknown_count": len(unknown_indices),
+            "rows": [],
+            "reason": "Pro bezpečný a časově přiměřený test je podporováno nejvýše 8 neznámých souhlasů."
+        }
+
+    history = long_shift_history
+    if history is None:
+        history = load_long_shift_history(selected_week)
+
+    rows = []
+    total = 2 ** len(unknown_indices)
+    completed = 0
+    progress = st.progress(0, text="Připravuji test kombinací souhlasů…")
+    for yes_count in range(len(unknown_indices) + 1):
+        for yes_indices in combinations(unknown_indices, yes_count):
+            scenario_prefs = prefs.copy(deep=True)
+            scenario_prefs.loc[unknown_indices, "long_shift_consent"] = "No"
+            if yes_indices:
+                scenario_prefs.loc[list(yes_indices), "long_shift_consent"] = "Yes"
+            try:
+                outcome = run_scheduling_algorithm(
+                    active_employees,
+                    scenario_prefs,
+                    shift_requirements,
+                    branches,
+                    selected_week,
+                    long_shift_history=history,
+                    solver_time_limit=solver_time_limit
+                )
+                if outcome.get("feasible"):
+                    result_status = "feasible"
+                elif int(outcome.get("solver_status", -1)) == 2:
+                    result_status = "infeasible"
+                else:
+                    result_status = "unknown"
+                assigned = int(outcome.get("assigned_positions", 0))
+                unassigned = int(outcome.get("unassigned_positions", 0))
+                message = str(outcome.get("message", outcome.get("solver_message", "")))[:180]
+            except Exception as exc:
+                result_status = "unknown"
+                assigned = 0
+                unassigned = None
+                message = str(exc)[:180]
+            rows.append({
+                "yes_count": yes_count,
+                "status": result_status,
+                "assigned_positions": assigned,
+                "unassigned_positions": unassigned,
+                "message": message
+            })
+            completed += 1
+            progress.progress(completed / total, text=f"Ověřuji kombinaci {completed}/{total}…")
+    progress.empty()
+
+    summary = []
+    for yes_count in range(len(unknown_indices) + 1):
+        group = [r for r in rows if r["yes_count"] == yes_count]
+        summary.append({
+            "yes_count": yes_count,
+            "total": len(group),
+            "feasible": sum(r["status"] == "feasible" for r in group),
+            "infeasible": sum(r["status"] == "infeasible" for r in group),
+            "unknown": sum(r["status"] == "unknown" for r in group)
+        })
+
+    first_feasible = next((r["yes_count"] for r in summary if r["feasible"] > 0), None)
+    guaranteed_from = None
+    for candidate in range(len(unknown_indices) + 1):
+        tail = [r for r in summary if r["yes_count"] >= candidate]
+        if tail and all(r["feasible"] == r["total"] for r in tail):
+            guaranteed_from = candidate
+            break
+
+    return {
+        "status": "completed",
+        "unknown_count": len(unknown_indices),
+        "tested_combinations": len(rows),
+        "summary": summary,
+        "rows": rows,
+        "minimum_yes_with_any_feasible": first_feasible,
+        "guaranteed_yes_threshold": guaranteed_from,
+        "solver_time_limit_seconds_per_combination": solver_time_limit
+    }
+
+
+# ==========================================
 # 2.2. AI CONFLICT ANALYSIS
 # ==========================================
 def generate_ai_conflict_analysis(issues, selected_week, scenario_result=None):
@@ -245,9 +361,9 @@ def generate_ai_conflict_analysis(issues, selected_week, scenario_result=None):
         "total_issues": len(issues),
         "severity_counts": severity_counts,
         "grouped_issues": safe_issues,
-        "deterministic_scenario_test": scenario_result or {
+        "scenario_sweep": scenario_result or {
             "status": "not_run",
-            "reason": "Scénář nebylo možné bezpečně ověřit."
+            "reason": "Scénáře nebylo možné bezpečně ověřit."
         }
     }
 
@@ -258,24 +374,20 @@ VALIDAČNÍ DATA (výsledek přesné kontroly v Pythonu):
 {json.dumps(payload, ensure_ascii=False, indent=2)}
 
 TVŮJ ÚKOL:
-Neopakuj validační tabulku. Vyhodnoť skutečný výsledek scénářového testu z Pythonu a pomoz manažerovi zvolit další krok.
-- Uveď, co scénářový test skutečně ověřil.
-- Pokud test proběhl, vysvětli jeho výsledek a provozní kompromis.
-- Pokud test neproběhl, jasně řekni proč a nevydávej hypotézu za výsledek.
-- Navrhni nejvýše dvě možnosti a jeden doporučený další krok.
+Vyhodnoť souhrn všech hypotetických kombinací souhlasu, které ověřil Python/MILP. Neopakuj validační tabulku.
+- Vysvětli, zda existuje kombinace, při které lze rozvrh sestavit.
+- Rozliš „alespoň jedna kombinace funguje“ od „každá kombinace od tohoto počtu souhlasů funguje“.
+- Pokud jsou některé výsledky neznámé kvůli časovému limitu, nesmíš je označit jako neproveditelné.
+- Doporuč manažerovi, které skutečné odpovědi je třeba získat; simulace není souhlas zaměstnanců.
 
 PRAVIDLA:
-- Piš výhradně česky, maximálně 90 slov.
-- Začni jedním ze stavů: „Scénář je proveditelný“, „Scénář není proveditelný“ nebo „Proveditelnost zatím nelze určit“.
-- Rozlišuj výsledek optimalizačního testu od doporučení AI.
-- Používej pouze validační data a výsledek deterministického testu. Nevymýšlej pokrytí, směny ani dopady.
-- Test „všichni zaměstnanci s neznámým souhlasem = Ne“ je pouze hypotetická simulace; nesmí měnit skutečné preference ani databázi.
-- Pokud simulace vyšla jako proveditelná, řekni, že solver našel rozvrh pouze za předpokladu, že všichni s neznámým souhlasem dlouhou směnu odmítnou. Neznamená to, že zaměstnanci skutečně odmítli.
-- Pokud simulace nevyšla, netvrď, že plán je nemožný za všech okolností; jde pouze o testovaný scénář.
+- Piš výhradně česky, maximálně 70 slov.
+- Používej pouze souhrnné výsledky z Pythonu. Nevymýšlej čísla ani provozní důsledky.
 - Nikdy nenavrhuj obcházení smluvních dnů, povinného volna, souhlasu ani minimálního odpočinku 11/35 hodin.
 - Neměň databázi, preference, validační výsledky ani rozvrh. Konečné rozhodnutí náleží manažerovi.
+- Jasně uveď, že jde o hypotetické kombinace, nikoli skutečné odpovědi zaměstnanců.
 
-Vrať pouze stručný výstup s nadpisy „Výsledek scénáře“, „Co z toho plyne“ a „Další krok“.
+Vrať stručný závěr pro manažera.
 """
 
     response = client.models.generate_content(
@@ -2051,7 +2163,8 @@ def run_scheduling_algorithm(
     shift_requirements,
     branches,
     selected_week,
-    long_shift_history=None
+    long_shift_history=None,
+    solver_time_limit=90
 ):
     employees = (
         active_employees
@@ -2160,7 +2273,7 @@ def run_scheduling_algorithm(
         integrality=integrality,
         bounds=bounds,
         constraints=constraints,
-        options={"time_limit": 90}
+        options={"time_limit": float(solver_time_limit)}
     )
 
     if not result.success or result.x is None:
@@ -2173,7 +2286,9 @@ def run_scheduling_algorithm(
             ),
             "assignments": pd.DataFrame(),
             "assigned_positions": 0,
-            "unassigned_positions": total_demand * 7
+            "unassigned_positions": total_demand * 7,
+            "solver_status": int(getattr(result, "status", -1)),
+            "solver_message": str(getattr(result, "message", ""))
         }
 
     # Convert solution into employee/day/shift assignments.
@@ -3003,39 +3118,26 @@ with schedule_tab:
                 try:
                     scenario_result = {
                         "status": "not_run",
-                        "reason": "V datech jsou i jiné validační problémy; nejprve je nutné je opravit."
+                        "reason": "V datech jsou další validační problémy; nejprve je nutné je opravit."
                     }
                     issue_types = {str(item.get("issue_type", "")) for item in issues}
                     if issue_types == {"UNKNOWN_LONG_SHIFT_CONSENT"} and "long_shift_consent" in week_preferences.columns:
-                        scenario_preferences = week_preferences.copy()
-                        unknown_mask = (
-                            scenario_preferences["long_shift_consent"]
-                            .astype(str).str.strip().str.lower().isin(["unknown", ""])
-                        )
-                        scenario_preferences.loc[unknown_mask, "long_shift_consent"] = "No"
                         try:
-                            with st.spinner("Python ověřuje hypotetický scénář…"):
-                                scenario_outcome = run_scheduling_algorithm(
-                                    active_employees,
-                                    scenario_preferences,
-                                    shift_requirements,
-                                    branches,
-                                    selected_week,
-                                    long_shift_history=load_long_shift_history(selected_week)
-                                )
-                            scenario_result = {
-                                "status": "feasible" if scenario_outcome.get("feasible") else "infeasible",
-                                "assumption": "Všichni zaměstnanci s neznámým souhlasem hypoteticky volí Ne.",
-                                "assigned_positions": int(scenario_outcome.get("assigned_positions", 0)),
-                                "unassigned_positions": int(scenario_outcome.get("unassigned_positions", 0)),
-                                "solver_message": str(scenario_outcome.get("message", ""))[:500]
-                            }
+                            scenario_result = run_consent_scenario_sweep(
+                                active_employees,
+                                week_preferences,
+                                shift_requirements,
+                                branches,
+                                selected_week,
+                                long_shift_history=load_long_shift_history(selected_week),
+                                solver_time_limit=2.0
+                            )
                         except Exception as scenario_error:
                             scenario_result = {
                                 "status": "test_error",
                                 "reason": str(scenario_error)[:500]
                             }
-                    with st.spinner("AI vyhodnocuje výsledek scénáře a možnosti manažera…"):
+                    with st.spinner("AI vyhodnocuje souhrn ověřených scénářů…"):
                         report = generate_ai_conflict_analysis(
                             issues, selected_week, scenario_result=scenario_result
                         )
@@ -3047,7 +3149,49 @@ with schedule_tab:
                 if ai_result.get("error"):
                     st.error("AI rozbor se nepodařilo dokončit.")
                 elif ai_result.get("report"):
-                    with st.expander("Analýza AI — výsledek scénáře a doporučení", expanded=True):
+                    scenario_data = ai_result.get("scenario", {})
+                    if scenario_data.get("status") == "completed":
+                        st.markdown("### Přehled ověřených scénářů")
+                        min_yes = scenario_data.get("minimum_yes_with_any_feasible")
+                        guaranteed = scenario_data.get("guaranteed_yes_threshold")
+                        metric_cols = st.columns(2)
+                        with metric_cols[0]:
+                            st.metric(
+                                "Nejmenší počet souhlasů, při kterém byla nalezena alespoň jedna možnost",
+                                f"{min_yes} / {scenario_data.get('unknown_count')}" if min_yes is not None else "Nenalezeno"
+                            )
+                        with metric_cols[1]:
+                            st.metric(
+                                "Počet souhlasů, od kterého fungovaly všechny testované kombinace",
+                                f"{guaranteed} / {scenario_data.get('unknown_count')}" if guaranteed is not None else "Nepotvrzeno"
+                            )
+                        chart_rows = []
+                        for item in scenario_data.get("summary", []):
+                            chart_rows.append({
+                                "Počet souhlasů Ano": str(item["yes_count"]),
+                                "Proveditelné": item["feasible"],
+                                "Neproveditelné": item["infeasible"],
+                                "Nejasný výsledek": item["unknown"]
+                            })
+                        if chart_rows:
+                            chart_df = pd.DataFrame(chart_rows).set_index("Počet souhlasů Ano")
+                            st.caption("Počet kombinací podle výsledku MILP. Časový limit znamená neznámý výsledek, nikoli neproveditelnost.")
+                            st.bar_chart(chart_df, use_container_width=True)
+                        with st.expander("Podrobnosti testu", expanded=False):
+                            detail_df = pd.DataFrame([
+                                {
+                                    "Počet souhlasů Ano": r["yes_count"],
+                                    "Proveditelné kombinace": r["feasible"],
+                                    "Neproveditelné kombinace": r["infeasible"],
+                                    "Neznámé výsledky": r["unknown"],
+                                    "Celkem kombinací": r["total"]
+                                }
+                                for r in scenario_data.get("summary", [])
+                            ])
+                            st.dataframe(detail_df, use_container_width=True, hide_index=True)
+                    elif scenario_data.get("status") in ("not_run", "test_error"):
+                        st.info(scenario_data.get("reason", "Scénářový test nebyl proveden."))
+                    with st.expander("Závěr AI a doporučení", expanded=True):
                         st.markdown(ai_result["report"])
         else:
             st.success("Kontrola úspěšná — můžete generovat rozvrh.")
