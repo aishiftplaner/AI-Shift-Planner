@@ -3151,44 +3151,93 @@ with schedule_tab:
                 elif ai_result.get("report"):
                     scenario_data = ai_result.get("scenario", {})
                     if scenario_data.get("status") == "completed":
-                        st.markdown("### Přehled ověřených scénářů")
+                        st.markdown("### Výsledek testu scénářů")
+                        summary_rows = scenario_data.get("summary", [])
+                        unknown_count = int(scenario_data.get("unknown_count", 0))
+                        tested = int(scenario_data.get("tested_combinations", sum(r.get("total", 0) for r in summary_rows)))
+                        feasible_total = sum(int(r.get("feasible", 0)) for r in summary_rows)
+                        infeasible_total = sum(int(r.get("infeasible", 0)) for r in summary_rows)
+                        unknown_total = sum(int(r.get("unknown", 0)) for r in summary_rows)
                         min_yes = scenario_data.get("minimum_yes_with_any_feasible")
                         guaranteed = scenario_data.get("guaranteed_yes_threshold")
-                        metric_cols = st.columns(2)
-                        with metric_cols[0]:
-                            st.metric(
-                                "Nejmenší počet souhlasů, při kterém byla nalezena alespoň jedna možnost",
-                                f"{min_yes} / {scenario_data.get('unknown_count')}" if min_yes is not None else "Nenalezeno"
+
+                        metric_cols = st.columns(3)
+                        metric_cols[0].metric("Ověřené kombinace", f"{tested} / {2 ** unknown_count}")
+                        metric_cols[1].metric("Nalezená řešení", feasible_total)
+                        metric_cols[2].metric("Nejasné výsledky", unknown_total)
+
+                        if feasible_total > 0:
+                            st.success(
+                                f"Alespoň jedno proveditelné řešení bylo nalezeno při "
+                                f"{min_yes} souhlasech z {unknown_count}."
                             )
-                        with metric_cols[1]:
-                            st.metric(
-                                "Počet souhlasů, od kterého fungovaly všechny testované kombinace",
-                                f"{guaranteed} / {scenario_data.get('unknown_count')}" if guaranteed is not None else "Nepotvrzeno"
+                        elif unknown_total > 0:
+                            st.warning(
+                                "Zatím nebylo potvrzeno žádné proveditelné řešení. "
+                                f"U {unknown_total} kombinací ale solver nedal jednoznačný výsledek; "
+                                "nelze je proto označit za neproveditelné."
                             )
+                        else:
+                            st.error(
+                                f"V žádné z {tested} otestovaných kombinací nebyl nalezen proveditelný rozvrh. "
+                                "Samotný počet souhlasů tedy nestačí — záleží také na tom, kteří konkrétní "
+                                "zaměstnanci souhlasí."
+                            )
+
+                        st.markdown("#### Kolik kombinací fungovalo?")
+                        st.caption(
+                            "Vodorovná osa = počet zaměstnanců, kteří hypoteticky zvolili Ano. "
+                            "Výška barevného sloupce = počet různých kombinací odpovědí."
+                        )
+
                         chart_rows = []
-                        for item in scenario_data.get("summary", []):
+                        for item in summary_rows:
                             chart_rows.append({
-                                "Počet souhlasů Ano": str(item["yes_count"]),
-                                "Proveditelné": item["feasible"],
-                                "Neproveditelné": item["infeasible"],
-                                "Nejasný výsledek": item["unknown"]
+                                "Počet odpovědí Ano": str(item["yes_count"]),
+                                "Rozvrh lze sestavit": int(item["feasible"]),
+                                "Rozvrh nelze sestavit": int(item["infeasible"]),
+                                "Výsledek není znám": int(item["unknown"])
                             })
                         if chart_rows:
-                            chart_df = pd.DataFrame(chart_rows).set_index("Počet souhlasů Ano")
-                            st.caption("Počet kombinací podle výsledku MILP. Časový limit znamená neznámý výsledek, nikoli neproveditelnost.")
-                            st.bar_chart(chart_df, use_container_width=True)
-                        with st.expander("Podrobnosti testu", expanded=False):
-                            detail_df = pd.DataFrame([
-                                {
-                                    "Počet souhlasů Ano": r["yes_count"],
-                                    "Proveditelné kombinace": r["feasible"],
-                                    "Neproveditelné kombinace": r["infeasible"],
-                                    "Neznámé výsledky": r["unknown"],
-                                    "Celkem kombinací": r["total"]
-                                }
-                                for r in scenario_data.get("summary", [])
-                            ])
-                            st.dataframe(detail_df, use_container_width=True, hide_index=True)
+                            chart_df = pd.DataFrame(chart_rows).set_index("Počet odpovědí Ano")
+                            st.bar_chart(
+                                chart_df,
+                                color=["#16A34A", "#DC2626", "#64748B"],
+                                stack="zero",
+                                use_container_width=True
+                            )
+                            st.caption(
+                                "Zelená = MILP našel řešení · červená = MILP prokázal, že řešení neexistuje "
+                                "· šedá = výsledek je neznámý (např. kvůli časovému limitu)."
+                            )
+
+                        st.markdown("#### Přesné počty podle počtu souhlasů")
+                        detail_df = pd.DataFrame([
+                            {
+                                "Souhlasy Ano": f'{r["yes_count"]} z {unknown_count}',
+                                "Proveditelné kombinace": f'{r["feasible"]} z {r["total"]}',
+                                "Neproveditelné kombinace": r["infeasible"],
+                                "Neznámé výsledky": r["unknown"]
+                            }
+                            for r in summary_rows
+                        ])
+                        st.dataframe(detail_df, use_container_width=True, hide_index=True)
+
+                        if min_yes is not None:
+                            st.info(
+                                f"Nejmenší počet souhlasů, při kterém byla nalezena alespoň jedna možnost: "
+                                f"{min_yes} z {unknown_count}. Neznamená to, že libovolná skupina "
+                                f"{min_yes} zaměstnanců zajistí proveditelný rozvrh."
+                            )
+                        if guaranteed is not None:
+                            st.info(
+                                f"Od {guaranteed} souhlasů byly proveditelné všechny otestované kombinace "
+                                "s tímto počtem i vyšším."
+                            )
+                        elif feasible_total > 0:
+                            st.caption(
+                                "Není potvrzen počet souhlasů, od kterého by fungovaly úplně všechny kombinace."
+                            )
                     elif scenario_data.get("status") in ("not_run", "test_error"):
                         st.info(scenario_data.get("reason", "Scénářový test nebyl proveden."))
                     with st.expander("Závěr AI a doporučení", expanded=True):
